@@ -34,6 +34,7 @@ Writes a 24-bit WAV with the input's rate and channels. Requires numpy, scipy, s
 """
 
 import argparse
+import json
 import sys
 import traceback
 
@@ -361,6 +362,122 @@ def plan_correction(pitch, scale, off_key_cost, strength, drift, speed_ms, hard)
     return shift, notes, None
 
 
+def apply_custom_curve(pitch, shift, hop_s, spec):
+    """Apply hand-drawn F0 curve targets, relative semitone offsets, or xiqang glide presets.
+
+    spec is a dict with optional keys:
+      - points:  [{"t": sec, "midi": float}, ...]  absolute target F0 (overrides auto-tune where drawn)
+      - offsets: [{"t": sec, "semitones": float}, ...]  additive semitone deltas interpolated in time
+      - glides:  [{"start": sec, "end": sec, "style": "jiangnan_scoop"|"falsetto_flick"|"trailing_dip"|"opera_vibrato", "depth": semitones}, ...]
+    Unvoiced frames always keep shift == 0 so consonants and breaths stay untouched.
+    """
+    n = len(pitch)
+    out = shift.copy()
+    voiced = np.isfinite(pitch)
+    if not isinstance(spec, dict) or n == 0:
+        return out
+
+    times = np.arange(n) * hop_s
+
+    # 1. Absolute hand-drawn MIDI pitch points (from PitchView brush or MCP)
+    raw_pts = spec.get("points") or []
+    pts = []
+    for p in raw_pts:
+        if isinstance(p, dict) and "t" in p and "midi" in p:
+            t, m = float(p["t"]), float(p["midi"])
+            if np.isfinite(t) and np.isfinite(m) and m > 12.0:
+                pts.append((t, m))
+    if pts:
+        pts.sort(key=lambda x: x[0])
+        # Group into contiguous strokes (gap > 0.12s starts a new stroke)
+        strokes = [[pts[0]]]
+        for pt in pts[1:]:
+            if pt[0] - strokes[-1][-1][0] > 0.12:
+                strokes.append([pt])
+            else:
+                strokes[-1].append(pt)
+        for stroke in strokes:
+            ts = np.array([p[0] for p in stroke], dtype=np.float64)
+            ms = np.array([p[1] for p in stroke], dtype=np.float64)
+            t0, t1 = ts[0], ts[-1]
+            lo = max(0, int(np.floor(t0 / hop_s)))
+            hi = min(n, int(np.ceil(t1 / hop_s)) + 1)
+            if hi <= lo:
+                continue
+            seg_t = times[lo:hi]
+            target_m = np.interp(seg_t, ts, ms) if len(ts) > 1 else np.full(len(seg_t), ms[0])
+            # Blend smoothly at stroke edges (up to 3 frames = 30 ms)
+            w = np.ones(len(seg_t), dtype=np.float64)
+            fade = min(3, len(seg_t) // 2)
+            if fade > 0:
+                ramp = 0.5 - 0.5 * np.cos(np.pi * (np.arange(fade) + 0.5) / fade)
+                w[:fade] = ramp
+                w[-fade:] = ramp[::-1]
+            for k, idx in enumerate(range(lo, hi)):
+                if voiced[idx]:
+                    desired_shift = target_m[k] - pitch[idx]
+                    out[idx] = out[idx] * (1.0 - w[k]) + desired_shift * w[k]
+
+    # 2. Relative semitone offsets
+    raw_offs = spec.get("offsets") or []
+    offs = []
+    for o in raw_offs:
+        if isinstance(o, dict) and "t" in o and "semitones" in o:
+            t, s = float(o["t"]), float(o["semitones"])
+            if np.isfinite(t) and np.isfinite(s):
+                offs.append((t, s))
+    if offs:
+        offs.sort(key=lambda x: x[0])
+        ts = np.array([o[0] for o in offs], dtype=np.float64)
+        ss = np.array([o[1] for o in offs], dtype=np.float64)
+        lo = max(0, int(np.floor(ts[0] / hop_s)))
+        hi = min(n, int(np.ceil(ts[-1] / hop_s)) + 1)
+        if hi > lo:
+            interp_off = np.interp(times[lo:hi], ts, ss)
+            interp_off = smooth(interp_off, 3)
+            out[lo:hi] += interp_off
+
+    # 3. Expressive xiqang / vocal glide presets over [start, end]
+    for g in spec.get("glides") or []:
+        if not isinstance(g, dict):
+            continue
+        t0 = float(g.get("start", 0.0))
+        t1 = float(g.get("end", 0.0))
+        if t1 <= t0 + 0.02:
+            continue
+        style = str(g.get("style", "jiangnan_scoop")).lower()
+        depth = float(g.get("depth", 2.0))
+        lo = max(0, int(np.floor(t0 / hop_s)))
+        hi = min(n, int(np.ceil(t1 / hop_s)) + 1)
+        if hi <= lo:
+            continue
+        u = np.clip((times[lo:hi] - t0) / (t1 - t0), 0.0, 1.0)
+        if style == "jiangnan_scoop":
+            # Weak Jiangnan xiqang scoop: quick rise into upper ornament, lingering gentle fall with subtle vibrato
+            fall = np.maximum(0.0, np.cos(0.5 * np.pi * np.maximum(0.0, u - 0.28) / 0.72)) ** 1.4
+            env = np.where(u < 0.28, np.sin(0.5 * np.pi * u / 0.28), fall)
+            vib = 0.12 * depth * np.sin(2.0 * np.pi * 5.2 * (times[lo:hi] - t0)) * np.clip((u - 0.35) / 0.3, 0.0, 1.0) * (1.0 - u)
+            delta = depth * env + vib
+        elif style == "falsetto_flick":
+            # Crisp upper flick near the end of a syllable (戏腔甩尾/挑音)
+            center = 0.72
+            width = 0.16
+            delta = depth * np.exp(-0.5 * ((u - center) / width) ** 2)
+        elif style == "trailing_dip":
+            # Soft downward sigh / trailing drop on the tail of a sustained syllable
+            delta = -abs(depth) * (u ** 1.8) * np.sin(np.pi * np.minimum(1.0, u * 1.15))
+        elif style == "opera_vibrato":
+            # Delayed Chinese opera vibrato (5.5 Hz) swelling in after attack
+            swell = np.sin(np.pi * u) * np.clip(u / 0.3, 0.0, 1.0)
+            delta = 0.5 * depth * swell * np.sin(2.0 * np.pi * 5.5 * (times[lo:hi] - t0))
+        else:
+            delta = depth * np.sin(np.pi * u)
+        out[lo:hi] += delta
+
+    out[~voiced] = 0.0
+    return out
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 # moving it
 
@@ -448,6 +565,9 @@ def main():
     parser.add_argument("--drift", type=float, default=0.3, help="how much of the wandering inside a note goes, 0-1")
     parser.add_argument("--speed", type=float, default=35.0, help="milliseconds of the S-curve from one note's correction to the next")
     parser.add_argument("--hard", action="store_true", help="the Auto-Tune effect")
+    parser.add_argument("--curve-json", default="", help="JSON file with hand-drawn F0 points, relative offsets, or xiqang glide presets")
+    parser.add_argument("--no-auto-tune", action="store_true", help="skip automatic scale pitch correction; apply only --curve-json edits")
+    parser.add_argument("--analyze-only", action="store_true", help="analyze pitch and notes only without writing audio")
     args = parser.parse_args()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -481,32 +601,44 @@ def main():
             print("KEY", key, flush=True)
         scale = parse_key(key)
         off_key_cost = OFF_KEY_COST[args.scale] if scale is not None else 0.0
-        shift, notes, plan = plan_correction(pitch, scale, off_key_cost, strength, drift, args.speed, args.hard)
-
-        progress(60, "moving the notes")
-        times = np.arange(len(audio)) / sr
-        frame_times = np.arange(len(pitch)) * hop_s
-        hz = 440.0 * 2.0 ** ((np.nan_to_num(pitch, nan=-1000.0) - 69.0) / 12.0)
-        voiced_frames = np.isfinite(pitch)
-        # the frame each sample belongs to (pYIN frames are centred on their time)
-        frame_of = np.minimum(np.round(times / hop_s).astype(np.int64), len(pitch) - 1)
-        voiced_at = voiced_frames[frame_of]
-        period = np.where(voiced_at, sr / np.maximum(hz[frame_of], 1.0), 0.0)
-        # the S-curves at every sample, not just every 10 ms frame
-        if plan is not None:
-            semitones = correction_at(times, plan, hop_s, args.speed) * edge_envelope(times, voiced_at, args.speed)
+        if args.no_auto_tune:
+            shift = np.zeros(len(pitch))
+            notes = [(s, e, note_centre(pitch[s:e]), note_centre(pitch[s:e])) for s, e in find_notes(pitch)]
+            plan = None
         else:
-            semitones = np.interp(times, frame_times, shift)
-        ratio_at = 2.0 ** (semitones / 12.0)
-        marks = pitch_marks(mono, sr, period)
-        progress(75, "moving the notes")
-        tuned = psola(audio, sr, marks, voiced_at, ratio_at)
-        peak = np.max(np.abs(tuned))
-        if peak > 0.999: # the grains can add up a hair over the original's peaks
-            tuned *= 0.999 / peak
+            shift, notes, plan = plan_correction(pitch, scale, off_key_cost, strength, drift, args.speed, args.hard)
 
-        progress(92, "writing the result")
-        sf.write(args.output, tuned, sr, subtype="PCM_24")
+        if args.curve_json:
+            with open(args.curve_json, "r", encoding="utf-8") as fh:
+                curve_spec = json.load(fh)
+            shift = apply_custom_curve(pitch, shift, hop_s, curve_spec)
+            plan = None
+
+        voiced_frames = np.isfinite(pitch)
+        if not args.analyze_only:
+            progress(60, "moving the notes")
+            times = np.arange(len(audio)) / sr
+            frame_times = np.arange(len(pitch)) * hop_s
+            hz = 440.0 * 2.0 ** ((np.nan_to_num(pitch, nan=-1000.0) - 69.0) / 12.0)
+            # the frame each sample belongs to (pYIN frames are centred on their time)
+            frame_of = np.minimum(np.round(times / hop_s).astype(np.int64), len(pitch) - 1)
+            voiced_at = voiced_frames[frame_of]
+            period = np.where(voiced_at, sr / np.maximum(hz[frame_of], 1.0), 0.0)
+            # the S-curves at every sample, not just every 10 ms frame
+            if plan is not None:
+                semitones = correction_at(times, plan, hop_s, args.speed) * edge_envelope(times, voiced_at, args.speed)
+            else:
+                semitones = np.interp(times, frame_times, shift) * edge_envelope(times, voiced_at, args.speed)
+            ratio_at = 2.0 ** (semitones / 12.0)
+            marks = pitch_marks(mono, sr, period)
+            progress(75, "moving the notes")
+            tuned = psola(audio, sr, marks, voiced_at, ratio_at)
+            peak = np.max(np.abs(tuned))
+            if peak > 0.999: # the grains can add up a hair over the original's peaks
+                tuned *= 0.999 / peak
+
+            progress(92, "writing the result")
+            sf.write(args.output, tuned, sr, subtype="PCM_24")
 
         before, after, moved = [], [], 0
         for s, e, sung, corrected in notes:

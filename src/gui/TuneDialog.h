@@ -7,40 +7,66 @@
 #include "ScriptJob.h"
 
 #include <QDialog>
+#include <QJsonArray>
+#include <QJsonObject>
 #include <QWidget>
 
+#include <map>
 #include <vector>
 
 class QCheckBox;
 class QComboBox;
 class QLabel;
+class QMouseEvent;
 class QProgressBar;
 class QPushButton;
 class QScrollArea;
 class QSlider;
 
-// What was sung (grey) and the corrected pitch (orange) over the notes of the key.
+// What was sung (grey), corrected pitch (orange), and hand-drawn F0 xiqang glide curve (cyan) over the key's notes.
 class PitchView : public QWidget {
+    Q_OBJECT
+
 public:
     struct Note {
         double start, end, sung, corrected; // seconds, MIDI numbers
     };
+    enum class BrushMode { Off, Draw, Erase };
 
     explicit PitchView(QWidget* parent = nullptr);
     void setScale(const QList<int>& pitchClasses); // empty: every semitone
     void setNotes(const std::vector<Note>& notes);
     void setCurves(double hop, const std::vector<float>& sung, const std::vector<float>& tuned);
+    void setBrushMode(BrushMode mode);
+    BrushMode brushMode() const { return fBrush; }
+    void clearCustomCurve();
+    bool hasCustomCurve() const { return !fCustomPoints.empty(); }
+    QJsonArray customPointsJson() const;
     void clear();
+
+signals:
+    void customCurveChanged(bool hasCurve);
 
 protected:
     void paintEvent(QPaintEvent* event) override;
+    void mousePressEvent(QMouseEvent* event) override;
+    void mouseMoveEvent(QMouseEvent* event) override;
+    void mouseReleaseEvent(QMouseEvent* event) override;
 
 private:
     void fit();
+    void applyBrushAt(const QPointF& pos, bool interpolateFromLast);
+    double xToSeconds(double x) const;
+    double yToPitch(double y) const;
 
     QList<int> fScale;
     std::vector<Note> fNotes;
     std::vector<float> fSung, fTuned;
+    std::map<int, float> fCustomPoints; // frame index -> hand-drawn MIDI pitch
+    BrushMode fBrush = BrushMode::Off;
+    bool fPainting = false;
+    int fLastFrame = -1;
+    float fLastPitch = 0.0f;
     double fHop = 0.01;
     double fLow = 55.0, fHigh = 79.0;
 };
@@ -60,6 +86,10 @@ public:
 
     void setAutoStart(bool autoStart); // start right away (tests)
     void setListening(bool tuned);     // the A/B switch, as the track is now
+    void runAnalyzeOnly();             // detect F0 & notes without modifying audio (MCP ai_f0_analyze)
+    void runF0Curve(const QJsonObject& curveSpec, bool autoTuneFirst); // apply custom F0 curve/glides (MCP ai_f0_edit)
+    QJsonArray lastNotesJson() const;
+    QString lastKey() const { return fFoundKey; }
 
     static QString tunedFileFor(const QString& original); // where the tuned take of a file goes
 
@@ -74,6 +104,8 @@ protected:
 
 private:
     void start();
+    void startWithCurve(const QJsonObject& curveSpec, bool autoTuneFirst, bool analyzeOnly);
+    void applyCustomCurve();
     void finish(bool ok, const QString& message);
     void showResult(const QString& key, const QString& value);
     void applyPreset();
@@ -88,12 +120,14 @@ private:
     QString fOriginal;
     QString fOutput;
     QString fOutputPartial;
+    QString fCurveFile;
     std::vector<PitchView::Note> fNotes;
     std::vector<float> fSungCurve;
     QString fFoundKey; // what --key auto heard
     bool fBusy = false;
     bool fDone = false;
     bool fNotSolo = false;
+    bool fAnalyzeOnlyRun = false;
 
     QComboBox* fTrack = nullptr;
     QComboBox* fKey = nullptr;
@@ -106,6 +140,10 @@ private:
     QLabel* fResult = nullptr;
     QScrollArea* fScroll = nullptr;
     PitchView* fView = nullptr;
+    QPushButton* fDrawBrush = nullptr;
+    QPushButton* fEraseBrush = nullptr;
+    QPushButton* fClearCurve = nullptr;
+    QPushButton* fApplyCurve = nullptr;
     QPushButton* fStart = nullptr;
     QPushButton* fCancel = nullptr;
     QPushButton* fAB = nullptr;

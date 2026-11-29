@@ -1194,6 +1194,53 @@ void Control::call(const QString& tool, const QJsonObject& args, Reply reply)
                      stems ? static_cast<QWidget*>(w.fStemDialog) : static_cast<QWidget*>(w.fTuneDialog));
             result = QJsonObject{{QStringLiteral("started"), stems ? QStringLiteral("stems") : QStringLiteral("tune")}};
         }
+        else if (tool == QLatin1String("ai_f0_analyze"))
+        {
+            const int track = trackArg();
+            if (tracks[track].kind != chost::TrackKind::Audio || tracks[track].file.empty())
+                throw Fail{QStringLiteral("track %1 has no audio").arg(track)};
+            w.selectTrack(track);
+            freshDialog(w.fTuneDialog, QStringLiteral("F0 pitch analysis"));
+            w.tune(false);
+            check();
+            if (!w.fTuneDialog)
+                throw Fail{QStringLiteral("pitch editor could not open")};
+            w.fTuneDialog->runAnalyzeOnly();
+            startJob(QStringLiteral("f0_analyze"), QString::fromStdString(tracks[track].name), w.fTuneDialog);
+            result = QJsonObject{{QStringLiteral("started"), QStringLiteral("f0_analyze")}};
+        }
+        else if (tool == QLatin1String("get_f0_notes"))
+        {
+            if (!w.fTuneDialog)
+                throw Fail{QStringLiteral("no F0 analysis yet; run ai_f0_analyze or ai_tune first")};
+            result = QJsonObject{{QStringLiteral("key"), w.fTuneDialog->lastKey()},
+                                 {QStringLiteral("notes"), w.fTuneDialog->lastNotesJson()}};
+        }
+        else if (tool == QLatin1String("ai_f0_edit"))
+        {
+            const int track = trackArg();
+            if (tracks[track].kind != chost::TrackKind::Audio || tracks[track].file.empty())
+                throw Fail{QStringLiteral("track %1 has no audio").arg(track)};
+            QJsonObject curveSpec;
+            if (has("points"))
+                curveSpec.insert(QStringLiteral("points"), args.value(QStringLiteral("points")).toArray());
+            if (has("offsets"))
+                curveSpec.insert(QStringLiteral("offsets"), args.value(QStringLiteral("offsets")).toArray());
+            if (has("glides"))
+                curveSpec.insert(QStringLiteral("glides"), args.value(QStringLiteral("glides")).toArray());
+            if (curveSpec.isEmpty())
+                throw Fail{QStringLiteral("provide at least one of points, offsets, or glides")};
+            const bool autoTuneFirst = args.value(QStringLiteral("auto_tune_first")).toBool(false);
+            w.selectTrack(track);
+            freshDialog(w.fTuneDialog, QStringLiteral("F0 curve editing"));
+            w.tune(false);
+            check();
+            if (!w.fTuneDialog)
+                throw Fail{QStringLiteral("pitch editor could not open")};
+            w.fTuneDialog->runF0Curve(curveSpec, autoTuneFirst);
+            startJob(QStringLiteral("f0_edit"), QString::fromStdString(tracks[track].name), w.fTuneDialog);
+            result = QJsonObject{{QStringLiteral("started"), QStringLiteral("f0_edit")}};
+        }
         else if (tool == QLatin1String("ai_transcribe"))
         {
             const bool all = !has("track");

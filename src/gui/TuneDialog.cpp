@@ -9,8 +9,10 @@
 #include <QFileInfo>
 #include <QFormLayout>
 #include <QHBoxLayout>
+#include <QJsonDocument>
 #include <QLabel>
 #include <QMessageBox>
+#include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
 #include <QProgressBar>
@@ -37,8 +39,8 @@ PitchView::PitchView(QWidget* parent)
     : QWidget(parent)
 {
     setFixedHeight(kViewHeight);
-    setToolTip(QStringLiteral("灰线：原来唱的音高；橙线：修音后的音高；横条：每个音修正到的位置。"
-                              "亮一些的横格是调内音。"));
+    setToolTip(QStringLiteral("灰线：原来唱的音高；橙线：修音后的音高；青线：手绘 F0 戏腔滑音曲线；横条：每个音修正到的位置。"
+                              "亮一些的横格是调内音。开启“F0 戏腔画笔”后可直接左键手绘单字滑音。"));
 }
 
 void PitchView::setScale(const QList<int>& pitchClasses)
@@ -61,12 +63,138 @@ void PitchView::setCurves(double hop, const std::vector<float>& sung, const std:
     fit();
 }
 
+void PitchView::setBrushMode(BrushMode mode)
+{
+    fBrush = mode;
+    if (mode == BrushMode::Draw)
+        setCursor(Qt::CrossCursor);
+    else if (mode == BrushMode::Erase)
+        setCursor(Qt::PointingHandCursor);
+    else
+        unsetCursor();
+}
+
+void PitchView::clearCustomCurve()
+{
+    if (fCustomPoints.empty())
+        return;
+    fCustomPoints.clear();
+    update();
+    emit customCurveChanged(false);
+}
+
+QJsonArray PitchView::customPointsJson() const
+{
+    QJsonArray arr;
+    for (const auto& [frame, midi] : fCustomPoints)
+    {
+        QJsonObject pt;
+        pt.insert(QStringLiteral("t"), std::round(frame * fHop * 1000.0) / 1000.0);
+        pt.insert(QStringLiteral("midi"), std::round(midi * 100.0) / 100.0);
+        arr.append(pt);
+    }
+    return arr;
+}
+
 void PitchView::clear()
 {
     fNotes.clear();
     fSung.clear();
     fTuned.clear();
+    fCustomPoints.clear();
+    emit customCurveChanged(false);
     fit();
+}
+
+double PitchView::xToSeconds(double x) const
+{
+    constexpr double left = 40.0;
+    return std::max(0.0, (x - left) / kPixelsPerSecond);
+}
+
+double PitchView::yToPitch(double y) const
+{
+    constexpr double top = 6.0;
+    const double bottom = height() - 18.0;
+    const double row = (bottom - top) / (fHigh - fLow);
+    return std::clamp(fLow + (bottom - y) / row, fLow, fHigh);
+}
+
+void PitchView::applyBrushAt(const QPointF& pos, bool interpolateFromLast)
+{
+    if (fSung.empty() || fBrush == BrushMode::Off)
+        return;
+    const int frame = std::clamp(static_cast<int>(std::llround(xToSeconds(pos.x()) / fHop)),
+                                 0, static_cast<int>(fSung.size()) - 1);
+    const float midi = static_cast<float>(yToPitch(pos.y()));
+    const bool hadPoints = !fCustomPoints.empty();
+
+    if (fBrush == BrushMode::Erase)
+    {
+        const int radius = 4; // +/- 40 ms eraser radius
+        for (int f = frame - radius; f <= frame + radius; ++f)
+            fCustomPoints.erase(f);
+    }
+    else
+    {
+        if (interpolateFromLast && fLastFrame >= 0 && fLastFrame != frame)
+        {
+            const int step = frame > fLastFrame ? 1 : -1;
+            const int span = std::abs(frame - fLastFrame);
+            for (int k = 1; k <= span; ++k)
+            {
+                const int f = fLastFrame + step * k;
+                const float frac = static_cast<float>(k) / static_cast<float>(span);
+                fCustomPoints[f] = fLastPitch + (midi - fLastPitch) * frac;
+            }
+        }
+        else
+        {
+            fCustomPoints[frame] = midi;
+        }
+        fLastFrame = frame;
+        fLastPitch = midi;
+    }
+
+    update();
+    if (hadPoints != !fCustomPoints.empty())
+        emit customCurveChanged(!fCustomPoints.empty());
+}
+
+void PitchView::mousePressEvent(QMouseEvent* event)
+{
+    if (fBrush != BrushMode::Off && event->button() == Qt::LeftButton && !fSung.empty())
+    {
+        fPainting = true;
+        fLastFrame = -1;
+        applyBrushAt(event->position(), false);
+        event->accept();
+        return;
+    }
+    QWidget::mousePressEvent(event);
+}
+
+void PitchView::mouseMoveEvent(QMouseEvent* event)
+{
+    if (fPainting && (event->buttons() & Qt::LeftButton))
+    {
+        applyBrushAt(event->position(), true);
+        event->accept();
+        return;
+    }
+    QWidget::mouseMoveEvent(event);
+}
+
+void PitchView::mouseReleaseEvent(QMouseEvent* event)
+{
+    if (fPainting && event->button() == Qt::LeftButton)
+    {
+        fPainting = false;
+        fLastFrame = -1;
+        event->accept();
+        return;
+    }
+    QWidget::mouseReleaseEvent(event);
 }
 
 void PitchView::fit()
@@ -164,6 +292,31 @@ void PitchView::paintEvent(QPaintEvent* event)
     };
     curve(fSung, QColor(0x9a, 0xa0, 0xa8), 1.2);
     curve(fTuned, QColor(0xe0, 0xa4, 0x3a), 1.8);
+
+    // Hand-drawn F0 xiqang glide overlay (bright cyan)
+    if (!fCustomPoints.empty())
+    {
+        QPainterPath customPath;
+        int prevFrame = -100;
+        for (const auto& [frame, midi] : fCustomPoints)
+        {
+            const double t = frame * fHop;
+            if (x(t) < visible.left() - 10 || x(t) > visible.right() + 10)
+            {
+                prevFrame = -100;
+                continue;
+            }
+            const QPointF pt(x(t), y(midi));
+            if (frame - prevFrame <= 2)
+                customPath.lineTo(pt);
+            else
+                customPath.moveTo(pt);
+            prevFrame = frame;
+        }
+        p.setBrush(Qt::NoBrush);
+        p.setPen(QPen(QColor(0x38, 0xd9, 0xa9), 2.4));
+        p.drawPath(customPath);
+    }
 
     if (fSung.empty())
     {
@@ -289,6 +442,20 @@ TuneDialog::TuneDialog(const std::vector<Source>& sources, int selected, const Q
     compare->addWidget(fAB);
     fPlay = new QPushButton(QStringLiteral("▶ 播放 / 暂停"));
     compare->addWidget(fPlay);
+    compare->addSpacing(12);
+    fDrawBrush = new QPushButton(QStringLiteral("✏ F0 戏腔画笔"));
+    fDrawBrush->setCheckable(true);
+    fDrawBrush->setToolTip(QStringLiteral("开启后在上方音高图上直接手绘单字 F0 滑音/挑音曲线（青线）"));
+    compare->addWidget(fDrawBrush);
+    fEraseBrush = new QPushButton(QStringLiteral("橡皮擦"));
+    fEraseBrush->setCheckable(true);
+    fEraseBrush->setToolTip(QStringLiteral("擦除局部手绘 F0 曲线"));
+    compare->addWidget(fEraseBrush);
+    fClearCurve = new QPushButton(QStringLiteral("清空手绘"));
+    compare->addWidget(fClearCurve);
+    fApplyCurve = new QPushButton(QStringLiteral("应用手绘 F0 曲线"));
+    fApplyCurve->setToolTip(QStringLiteral("将手绘的青色 F0 戏腔曲线写入人声轨（保留自然音色，不破坏辅音与换气）"));
+    compare->addWidget(fApplyCurve);
     compare->addStretch();
     layout->addLayout(compare);
 
@@ -328,6 +495,22 @@ TuneDialog::TuneDialog(const std::vector<Source>& sources, int selected, const Q
         emit listen(fOriginal, tuned);
     });
     connect(fPlay, &QPushButton::clicked, this, &TuneDialog::playToggled);
+    connect(fDrawBrush, &QPushButton::clicked, this, [this](bool checked) {
+        if (checked)
+            fEraseBrush->setChecked(false);
+        fView->setBrushMode(checked ? PitchView::BrushMode::Draw : PitchView::BrushMode::Off);
+    });
+    connect(fEraseBrush, &QPushButton::clicked, this, [this](bool checked) {
+        if (checked)
+            fDrawBrush->setChecked(false);
+        fView->setBrushMode(checked ? PitchView::BrushMode::Erase : PitchView::BrushMode::Off);
+    });
+    connect(fClearCurve, &QPushButton::clicked, fView, &PitchView::clearCustomCurve);
+    connect(fApplyCurve, &QPushButton::clicked, this, &TuneDialog::applyCustomCurve);
+    connect(fView, &PitchView::customCurveChanged, this, [this](bool hasCurve) {
+        fClearCurve->setEnabled(hasCurve && !fBusy);
+        fApplyCurve->setEnabled(hasCurve && !fBusy && !fSources.empty());
+    });
 
     connect(&fScript, &ScriptJob::progress, this, [this](int percent, const QString& message) {
         if (message.startsWith(QLatin1String("listening")))
@@ -401,6 +584,45 @@ void TuneDialog::setListening(bool tuned)
 
 void TuneDialog::start()
 {
+    startWithCurve({}, true, false);
+}
+
+void TuneDialog::applyCustomCurve()
+{
+    if (!fView->hasCustomCurve())
+        return;
+    QJsonObject spec;
+    spec.insert(QStringLiteral("points"), fView->customPointsJson());
+    startWithCurve(spec, false, false);
+}
+
+void TuneDialog::runAnalyzeOnly()
+{
+    startWithCurve({}, false, true);
+}
+
+void TuneDialog::runF0Curve(const QJsonObject& curveSpec, bool autoTuneFirst)
+{
+    startWithCurve(curveSpec, autoTuneFirst, false);
+}
+
+QJsonArray TuneDialog::lastNotesJson() const
+{
+    QJsonArray arr;
+    for (const PitchView::Note& n : fNotes)
+    {
+        QJsonObject o;
+        o.insert(QStringLiteral("start"), std::round(n.start * 1000.0) / 1000.0);
+        o.insert(QStringLiteral("end"), std::round(n.end * 1000.0) / 1000.0);
+        o.insert(QStringLiteral("sung_midi"), std::round(n.sung * 100.0) / 100.0);
+        o.insert(QStringLiteral("corrected_midi"), std::round(n.corrected * 100.0) / 100.0);
+        arr.append(o);
+    }
+    return arr;
+}
+
+void TuneDialog::startWithCurve(const QJsonObject& curveSpec, bool autoTuneFirst, bool analyzeOnly)
+{
     if (fBusy || fSources.empty())
         return;
     const Source& source = fSources[std::clamp(fTrack->currentIndex(), 0, static_cast<int>(fSources.size()) - 1)];
@@ -414,6 +636,7 @@ void TuneDialog::start()
     QDir().mkpath(QFileInfo(fOutput).absolutePath());
     // written next to it first: the last good result stays until this one is complete
     fOutputPartial = fOutput + QStringLiteral(".part.wav");
+    fAnalyzeOnlyRun = analyzeOnly;
     const Preset& preset = kPresets[std::clamp(fPreset->currentIndex(), 0, static_cast<int>(std::size(kPresets)) - 1)];
     QStringList args{QStringLiteral("--input"), fOriginal, QStringLiteral("--output"), fOutputPartial,
                      QStringLiteral("--strength"), QString::number(fStrength->value() / 100.0),
@@ -422,19 +645,43 @@ void TuneDialog::start()
                      QStringLiteral("--scale"), fStrict->isChecked() ? QStringLiteral("strict") : QStringLiteral("smart")};
     if (!chosenKey().isEmpty())
         args << QStringLiteral("--key") << chosenKey();
-    if (preset.hard)
+    if (preset.hard && autoTuneFirst)
         args << QStringLiteral("--hard");
+    if (!autoTuneFirst)
+        args << QStringLiteral("--no-auto-tune");
+    if (analyzeOnly)
+        args << QStringLiteral("--analyze-only");
+
+    if (!fCurveFile.isEmpty())
+    {
+        QFile::remove(fCurveFile);
+        fCurveFile.clear();
+    }
+    if (!curveSpec.isEmpty())
+    {
+        fCurveFile = fOutput + QStringLiteral(".curve.json");
+        QFile cf(fCurveFile);
+        if (cf.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        {
+            cf.write(QJsonDocument(curveSpec).toJson(QJsonDocument::Compact));
+            cf.close();
+            args << QStringLiteral("--curve-json") << fCurveFile;
+        }
+    }
 
     fNotes.clear();
     fSungCurve.clear();
     fFoundKey.clear();
     fNotSolo = false;
     fDone = false;
-    fView->clear();
+    if (curveSpec.isEmpty())
+        fView->clear();
     fView->setScale(scaleOf(chosenKey()));
     fResult->clear();
     fProgress->setValue(0);
-    fStatus->setText(QStringLiteral("正在准备（第一次会慢一点）…"));
+    fStatus->setText(analyzeOnly ? QStringLiteral("正在分析人声 F0 音高曲线…")
+                                 : (!curveSpec.isEmpty() ? QStringLiteral("正在应用手绘 F0 戏腔滑音曲线…")
+                                                         : QStringLiteral("正在准备（第一次会慢一点）…")));
     fBusy = true;
     setBusy(true);
     if (!fScript.start(QStringLiteral("chost_tune.py"), args))
@@ -490,6 +737,20 @@ void TuneDialog::showResult(const QString& key, const QString& value)
 void TuneDialog::finish(bool ok, const QString& message)
 {
     fBusy = false;
+    if (!fCurveFile.isEmpty())
+    {
+        QFile::remove(fCurveFile);
+        fCurveFile.clear();
+    }
+    if (ok && fAnalyzeOnlyRun)
+    {
+        fAnalyzeOnlyRun = false;
+        fProgress->setValue(100);
+        fStatus->setText(QStringLiteral("✓ F0 分析完成：共识别 %1 个音符。可用 F0 戏腔画笔手绘或通过 MCP 精雕滑音。").arg(fNotes.size()));
+        setBusy(false);
+        return;
+    }
+    fAnalyzeOnlyRun = false;
     if (ok)
     {
         // the track lets go of the previous tuned take, then the new one takes its place
@@ -531,6 +792,13 @@ void TuneDialog::setBusy(bool busy)
     fAB->setEnabled(fDone && !busy);
     fPlay->setEnabled(fDone);
     fOpenFolder->setEnabled(fDone);
+    if (fDrawBrush)
+    {
+        fDrawBrush->setEnabled(!busy && !fSungCurve.empty());
+        fEraseBrush->setEnabled(!busy && !fSungCurve.empty());
+        fClearCurve->setEnabled(!busy && fView->hasCustomCurve());
+        fApplyCurve->setEnabled(!busy && fView->hasCustomCurve() && !fSources.empty());
+    }
     for (QWidget* w : std::initializer_list<QWidget*>{fTrack, fKey, fStrict, fPreset})
         w->setEnabled(!busy);
     const bool hard = kPresets[std::clamp(fPreset->currentIndex(), 0, static_cast<int>(std::size(kPresets)) - 1)].hard;

@@ -334,6 +334,34 @@ static const char* const kTools = R"json([
   }, "required": ["track"]}
 },
 {
+  "name": "ai_f0_analyze",
+  "description": "Analyzes a vocal track's F0 pitch contour and syllable/note segments without modifying the audio. Runs in the background: follow with wait_for_jobs, then call get_f0_notes to inspect exact note timestamps and MIDI pitches before sculpting xiqang/vocal glides with ai_f0_edit.",
+  "inputSchema": {"type": "object", "properties": {
+    "track": {"type": "integer", "minimum": 0}
+  }, "required": ["track"]}
+},
+{
+  "name": "get_f0_notes",
+  "description": "Returns the detected vocal notes (start, end, sung_midi, corrected_midi) and detected key from the most recent ai_f0_analyze, ai_tune, or ai_f0_edit run.",
+  "inputSchema": {"type": "object", "properties": {}}
+},
+{
+  "name": "ai_f0_edit",
+  "description": "Applies custom F0 pitch curve edits and Chinese xiqang vocal glides to a vocal track via TD-PSOLA while keeping consonants, breaths and natural vocal timbre intact. Supports exact hand-drawn points [{t, midi}], relative semitone offsets [{t, semitones}], and expressive glide presets [{start, end, style, depth}] where style is jiangnan_scoop, falsetto_flick, trailing_dip, or opera_vibrato. Runs in the background: see wait_for_jobs.",
+  "inputSchema": {"type": "object", "properties": {
+    "track": {"type": "integer", "minimum": 0},
+    "auto_tune_first": {"type": "boolean", "description": "If true, runs scale pitch correction before applying the custom F0 curve. Default false (preserves the singer's original intonation except where edited)."},
+    "points": {"type": "array", "items": {"type": "object", "properties": {"t": {"type": "number", "minimum": 0}, "midi": {"type": "number"}}, "required": ["t", "midi"]}, "description": "Absolute target F0 curve points in seconds and MIDI pitch."},
+    "offsets": {"type": "array", "items": {"type": "object", "properties": {"t": {"type": "number", "minimum": 0}, "semitones": {"type": "number"}}, "required": ["t", "semitones"]}, "description": "Relative semitone offset control points over time."},
+    "glides": {"type": "array", "items": {"type": "object", "properties": {
+      "start": {"type": "number", "minimum": 0},
+      "end": {"type": "number", "minimum": 0},
+      "style": {"type": "string", "enum": ["jiangnan_scoop", "falsetto_flick", "trailing_dip", "opera_vibrato"]},
+      "depth": {"type": "number", "description": "Glide peak depth in semitones (e.g. 1.5 to 3.0 for subtle Jiangnan xiqang scoop)."}
+    }, "required": ["start", "end"]}, "description": "Expressive per-syllable xiqang/vocal glide presets."}
+  }, "required": ["track"]}
+},
+{
   "name": "ai_arrange",
   "description": "AI auto-arrangement: drums, bass, chords and more as new instrument tracks, following the chords heard in a track or the chords given. Runs in the background: see wait_for_jobs.",
   "inputSchema": {"type": "object", "properties": {
