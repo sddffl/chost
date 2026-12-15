@@ -489,13 +489,17 @@ def pitch_marks(mono, sr, period):
     period: samples per period at every sample, 0 where unvoiced."""
     from scipy.signal import butter, sosfiltfilt
 
-    lowpassed = sosfiltfilt(butter(2, min(900.0, sr * 0.4), fs=sr, output="sos"), mono)
     v_mask = period > 0
     if v_mask.any():
+        hz_v = sr / np.maximum(period[v_mask], 1.0)
+        f0_lo = max(50.0, min(float(np.percentile(hz_v, 5)) * 0.65, sr * 0.2))
+        f0_hi = min(900.0, max(f0_lo + 60.0, float(np.percentile(hz_v, 92)) * 1.45), sr * 0.4)
+        lowpassed = sosfiltfilt(butter(2, [f0_lo, f0_hi], btype="bandpass", fs=sr, output="sos"), mono)
         pos = float(np.percentile(lowpassed[v_mask], 98))
         neg = abs(float(np.percentile(lowpassed[v_mask], 2)))
         pol = 1.0 if pos >= 0.9 * neg else -1.0
     else:
+        lowpassed = sosfiltfilt(butter(2, min(900.0, sr * 0.4), fs=sr, output="sos"), mono)
         pol = 1.0
     sig = pol * lowpassed
 
@@ -507,7 +511,7 @@ def pitch_marks(mono, sr, period):
     while t < n:
         p = period[t]
         if p > 0:
-            lo, hi = max(0, int(round(t - 0.22 * p))), min(n, int(round(t + 0.22 * p)) + 1)
+            lo, hi = max(0, int(round(t - 0.18 * p))), min(n, int(round(t + 0.18 * p)) + 1)
             if hi > lo:
                 if prev_voiced_mark >= 0 and (t - prev_voiced_mark) < 1.8 * p and (hi - lo) >= 3:
                     # Combine single-polarity glottal pulse height with similarity to previous pulse
@@ -529,7 +533,7 @@ def pitch_marks(mono, sr, period):
                 if marks and peak <= marks[-1]:
                     peak = t
                 if prev_voiced_mark >= 0 and (t - prev_voiced_mark) < 1.8 * p:
-                    min_sep = prev_voiced_mark + int(0.55 * p)
+                    min_sep = prev_voiced_mark + int(0.70 * p)
                     if peak < min_sep:
                         peak = min(n - 1, max(t, min_sep))
                 t = peak
@@ -569,10 +573,22 @@ def psola(audio, sr, marks, voiced_at, ratio_at):
     kern = np.hanning(kw + 2)[1:-1]
     kern /= kern.sum()
 
+    from scipy.signal import butter, sosfiltfilt
+
+    use_split = sr >= 16000 and n > 32
+    if use_split:
+        lp_sos = butter(4, min(5000.0, sr * 0.42), btype="low", fs=sr, output="sos")
+        low_2d = sosfiltfilt(lp_sos, audio_2d, axis=0)
+        high_2d = audio_2d - low_2d
+
     runs = np.flatnonzero(np.diff(np.concatenate([[0], voiced_at.astype(np.int8), [0]])))
     for vs, ve in zip(runs[::2], runs[1::2]):
         if ve - vs < 16 or np.max(np.abs(ratio_at[vs:ve] - 1.0)) < 1e-4:
             continue
+
+        max_st = 12.0 * float(np.max(np.abs(np.log2(np.clip(ratio_at[vs:ve], 0.5, 2.0)))))
+        split_run = use_split and max_st <= 3.5
+        src_2d = low_2d if split_run else audio_2d
 
         m_lo = max(0, int(np.searchsorted(marks, vs)) - 1)
         m_hi = min(len(marks), int(np.searchsorted(marks, ve)) + 1)
@@ -604,13 +620,13 @@ def psola(audio, sr, marks, voiced_at, ratio_at):
             half_w = max(4, int(round(T_loc * max(1.0, 1.0 / r))))
             c = int(round(s))
 
-            # Overlap inside audio_2d around `a` and inside local [buf_lo, buf_hi) around `c`
+            # Overlap inside src_2d around `a` and inside local [buf_lo, buf_hi) around `c`
             k_min = max(-half_w + 1, -a, buf_lo - c)
             k_max = min(half_w, n - a, buf_hi - c)
             if k_max > k_min:
                 k = np.arange(k_min, k_max, dtype=np.float64)
                 w = 0.5 + 0.5 * np.cos(np.pi * k / float(half_w))
-                v_acc[(c + k_min - buf_lo) : (c + k_max - buf_lo)] += audio_2d[(a + k_min) : (a + k_max)] * w[:, None]
+                v_acc[(c + k_min - buf_lo) : (c + k_max - buf_lo)] += src_2d[(a + k_min) : (a + k_max)] * w[:, None]
                 w_acc[(c + k_min - buf_lo) : (c + k_max - buf_lo)] += w
 
             step_s = max(1.0, T_loc / r)
@@ -626,8 +642,13 @@ def psola(audio, sr, marks, voiced_at, ratio_at):
         w_smooth = np.convolve(w_pad, kern, mode="same")[kw:-kw]
 
         covered = w_slice > 1e-3
-        shifted = audio_2d[vs:ve].astype(np.float64, copy=True)
-        shifted[covered] = v_slice[covered] / np.maximum(w_smooth[covered], 1e-3)[:, None]
+        if split_run:
+            shifted_low = low_2d[vs:ve].astype(np.float64, copy=True)
+            shifted_low[covered] = v_slice[covered] / np.maximum(w_smooth[covered], 1e-3)[:, None]
+            shifted = shifted_low + high_2d[vs:ve]
+        else:
+            shifted = audio_2d[vs:ve].astype(np.float64, copy=True)
+            shifted[covered] = v_slice[covered] / np.maximum(w_smooth[covered], 1e-3)[:, None]
 
         # Seamless inner-edge raised-cosine crossfade strictly inside [vs, ve)
         fade_len = min(int(0.008 * sr), (ve - vs) // 4)

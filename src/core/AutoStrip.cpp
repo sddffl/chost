@@ -194,13 +194,13 @@ std::vector<StripSlot> channelStrip(const std::string& role, double trimDb, doub
     {
         add(eq(90.0f, 3500.0f, 2.0f));
         add(comp(-22.0f, 3.0f, 5.0f, 80.0f, 3.0f));
-        add(slot(StripKind::DeEsser, {{"threshold_db", -26.0f}, {"frequency_hz", 6500.0f}}));
+        add(slot(StripKind::DeEsser, {{"threshold_db", -20.0f}, {"frequency_hz", 6500.0f}}));
     }
     else if (role == "backing")
     {
         add(eq(150.0f, 5000.0f, 1.5f));
         add(comp(-24.0f, 4.0f, 10.0f, 120.0f, 2.0f));
-        add(slot(StripKind::DeEsser, {{"threshold_db", -28.0f}, {"frequency_hz", 6500.0f}}));
+        add(slot(StripKind::DeEsser, {{"threshold_db", -22.0f}, {"frequency_hz", 6500.0f}}));
     }
     else if (role == "bass")
     {
@@ -411,7 +411,7 @@ std::vector<std::pair<uint32_t, float>> stripValues(const StripSlot& slot, const
         };
         const float thDb = slot.param("threshold_db", -26.0f);
         setP("Threshold", std::clamp((thDb + 40.0f) / 40.0f, 0.0f, 1.0f));
-        setP("Range", 0.5f);
+        setP("Range", 0.22f);
         setP("Band Processing", 1.0f);
         setP("High-Pass Frequency", 0.65f);
         return values;

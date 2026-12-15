@@ -113,9 +113,9 @@ def stem(stem_id, path):
 
 
 def stem_name(path):
-    # audio-separator names its files "<input>_(<Stem>)_<model>.wav"
-    match = re.search(r"_\(([^)]+)\)", os.path.basename(path))
-    return match.group(1).lower() if match else os.path.splitext(os.path.basename(path))[0].lower()
+    # audio-separator names its files "<input>_(<Stem>)_<model>.wav" (use the last tag for chained passes)
+    matches = re.findall(r"_\(([^)]+)\)", os.path.basename(path))
+    return matches[-1].lower() if matches else os.path.splitext(os.path.basename(path))[0].lower()
 
 
 def device_name():
@@ -234,6 +234,10 @@ def separate(args):
 
     progress(22, "separating instruments")
     if roformer_vocals and instrumental:
+        inst_tmp = os.path.join(args.out, base + "__inst_tmp.wav")
+        _safe_remove(inst_tmp)
+        shutil.move(instrumental, inst_tmp)
+        instrumental = inst_tmp
         main = runner.run(DEMUCS_6, instrumental)
         _safe_remove(main.pop("vocals", None))
         _safe_remove(instrumental)

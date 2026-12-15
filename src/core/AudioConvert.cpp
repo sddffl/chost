@@ -105,7 +105,20 @@ bool decode(const std::string& path, Decoded& out, bool headerOnly)
     return false;
 }
 
-// Fast linear resampler: deterministic, sub-millisecond execution, no GUI freeze
+double besselI0(double x)
+{
+    double sum = 1.0;
+    double term = 1.0;
+    const double x2 = 0.25 * x * x;
+    for (int k = 1; k <= 12; ++k)
+    {
+        term *= x2 / (static_cast<double>(k) * static_cast<double>(k));
+        sum += term;
+    }
+    return sum;
+}
+
+// 32-tap Kaiser-windowed sinc polyphase FIR resampler: eliminates linear-interpolation HF aliasing & roll-off
 std::vector<float> resample(const std::vector<float>& in, uint32_t channels, uint32_t inRate, uint32_t outRate)
 {
     if (inRate == outRate || in.empty() || channels == 0)
@@ -114,6 +127,39 @@ std::vector<float> resample(const std::vector<float>& in, uint32_t channels, uin
     const double ratio = static_cast<double>(inRate) / outRate;
     const int64_t inFrames = static_cast<int64_t>(in.size() / channels);
     const int64_t outFrames = static_cast<int64_t>(std::floor(static_cast<double>(inFrames) / ratio));
+    if (outFrames <= 0 || inFrames <= 0)
+        return {};
+
+    constexpr int kTaps = 32;
+    constexpr int kHalf = kTaps / 2 - 1;
+    constexpr int kPhases = 512;
+    constexpr double kBeta = 8.5;
+    constexpr double kPi = 3.14159265358979323846;
+
+    const double cutoff = 0.46 * std::min(1.0, static_cast<double>(outRate) / static_cast<double>(inRate));
+    const double i0Beta = besselI0(kBeta);
+    std::vector<float> table(static_cast<size_t>(kPhases + 1) * kTaps);
+    for (int p = 0; p <= kPhases; ++p)
+    {
+        const double frac = static_cast<double>(p) / static_cast<double>(kPhases);
+        double sum = 0.0;
+        double row[kTaps];
+        for (int k = 0; k < kTaps; ++k)
+        {
+            const double x = static_cast<double>(k - kHalf) - frac;
+            const double sinc = std::abs(x) < 1e-9 ? 2.0 * cutoff
+                                                   : std::sin(2.0 * kPi * cutoff * x) / (kPi * x);
+            const double u = (2.0 * (static_cast<double>(k) - frac) / static_cast<double>(kTaps - 1)) - 1.0;
+            const double arg = std::max(0.0, 1.0 - u * u);
+            const double win = besselI0(kBeta * std::sqrt(arg)) / i0Beta;
+            row[k] = sinc * win;
+            sum += row[k];
+        }
+        const double inv = sum != 0.0 ? 1.0 / sum : 1.0;
+        float* dst = &table[static_cast<size_t>(p) * kTaps];
+        for (int k = 0; k < kTaps; ++k)
+            dst[k] = static_cast<float>(row[k] * inv);
+    }
 
     std::vector<float> out(static_cast<size_t>(outFrames) * channels);
 
@@ -121,14 +167,42 @@ std::vector<float> resample(const std::vector<float>& in, uint32_t channels, uin
     {
         const double t = static_cast<double>(n) * ratio;
         const int64_t base = static_cast<int64_t>(std::floor(t));
-        const float frac = static_cast<float>(t - base);
-        const int64_t next = std::min(base + 1, inFrames - 1);
+        const double frac = t - static_cast<double>(base);
+        const double pScaled = frac * static_cast<double>(kPhases);
+        const int p0 = std::clamp(static_cast<int>(pScaled), 0, kPhases - 1);
+        const float pf = static_cast<float>(pScaled - static_cast<double>(p0));
+        const float* h0 = &table[static_cast<size_t>(p0) * kTaps];
+        const float* h1 = &table[static_cast<size_t>(p0 + 1) * kTaps];
 
-        for (uint32_t c = 0; c < channels; ++c)
+        if (channels == 2)
         {
-            const float s0 = in[static_cast<size_t>(base) * channels + c];
-            const float s1 = in[static_cast<size_t>(next) * channels + c];
-            out[static_cast<size_t>(n) * channels + c] = s0 + frac * (s1 - s0);
+            float accL = 0.0f;
+            float accR = 0.0f;
+            for (int k = 0; k < kTaps; ++k)
+            {
+                const int64_t idx = std::clamp<int64_t>(base - kHalf + k, 0, inFrames - 1);
+                const float w = h0[k] + pf * (h1[k] - h0[k]);
+                const size_t pos = static_cast<size_t>(idx) * 2;
+                accL += in[pos] * w;
+                accR += in[pos + 1] * w;
+            }
+            const size_t oPos = static_cast<size_t>(n) * 2;
+            out[oPos] = accL;
+            out[oPos + 1] = accR;
+        }
+        else
+        {
+            const size_t oPos = static_cast<size_t>(n) * channels;
+            for (uint32_t c = 0; c < channels; ++c)
+                out[oPos + c] = 0.0f;
+            for (int k = 0; k < kTaps; ++k)
+            {
+                const int64_t idx = std::clamp<int64_t>(base - kHalf + k, 0, inFrames - 1);
+                const float w = h0[k] + pf * (h1[k] - h0[k]);
+                const size_t iPos = static_cast<size_t>(idx) * channels;
+                for (uint32_t c = 0; c < channels; ++c)
+                    out[oPos + c] += in[iPos + c] * w;
+            }
         }
     }
     return out;
