@@ -4,6 +4,7 @@
 
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QStringList>
@@ -108,38 +109,85 @@ bool isEmptySampler(const QString& name)
     return false;
 }
 
+bool isEffectShell(const chost::PluginEntry& entry)
+{
+    QString path = QString::fromStdString(entry.spec).section(QLatin1Char(':'), 1);
+    const int hash = path.lastIndexOf(QLatin1Char('#'));
+    if (hash >= 0)
+        path.truncate(hash);
+    const QString base = QFileInfo(path).completeBaseName();
+    return base.startsWith(QLatin1String("FX-"), Qt::CaseInsensitive)
+           || base.startsWith(QLatin1String("FX_"), Qt::CaseInsensitive)
+           || base.endsWith(QLatin1String("-FX"), Qt::CaseInsensitive)
+           || base.endsWith(QLatin1String("_FX"), Qt::CaseInsensitive)
+           || base.endsWith(QLatin1String(" FX"), Qt::CaseInsensitive);
+}
+
+bool isInstrumentPlugin(const chost::PluginEntry& entry)
+{
+    return entry.isSynth && !isEffectShell(entry);
+}
+
+static int formatRank(const std::string& format)
+{
+    if (format == "VST3") return 4;
+    if (format == "SFZ")  return 3;
+    if (format == "LV2")  return 3;
+    if (format == "SF2")  return 2;
+    if (format == "VST2") return 1;
+    return 0;
+}
+
 std::map<QString, chost::PluginEntry> autoMatch(const std::vector<chost::PluginEntry>& plugins)
 {
     // best first: a dedicated product beats a plugin that merely has the word in its name
     static const std::vector<std::pair<QString, QStringList>> wanted{
-        {QStringLiteral("drums"), {QStringLiteral("superior drummer"), QStringLiteral("ezdrummer"), QStringLiteral("addictive drums"),
-                                   QStringLiteral("steven slate drums"), QStringLiteral("ssd5"), QStringLiteral("bfd"), QStringLiteral("getgood"),
-                                   QStringLiteral("ggd"), QStringLiteral("mt power"), QStringLiteral("studio drummer"), QStringLiteral("battery"),
+        {QStringLiteral("drums"), {QStringLiteral("superior drummer"), QStringLiteral("ezdrummer"), QStringLiteral("groove agent"),
+                                   QStringLiteral("addictive drums"), QStringLiteral("steven slate drums"), QStringLiteral("ssd5"),
+                                   QStringLiteral("bfd"), QStringLiteral("getgood"), QStringLiteral("ggd"), QStringLiteral("mt power"),
+                                   QStringLiteral("studio drummer"), QStringLiteral("battery"), QStringLiteral("sm drums"),
                                    QStringLiteral("drum")}},
         {QStringLiteral("bass"), {QStringLiteral("trilian"), QStringLiteral("modo bass"), QStringLiteral("ample bass"), QStringLiteral("ezbass"),
                                   QStringLiteral("scarbee"), QStringLiteral("bass")}},
-        {QStringLiteral("piano"), {QStringLiteral("keyscape"), QStringLiteral("pianoteq"), QStringLiteral("ivory"), QStringLiteral("noire"),
-                                   QStringLiteral("grandeur"), QStringLiteral("addictive keys"), QStringLiteral("ezkeys"), QStringLiteral("piano")}},
+        {QStringLiteral("piano"), {QStringLiteral("keyscape"), QStringLiteral("ezkeys"), QStringLiteral("pianoteq"), QStringLiteral("ivory"),
+                                   QStringLiteral("noire"), QStringLiteral("grandeur"), QStringLiteral("addictive keys"),
+                                   QStringLiteral("meta piano"), QStringLiteral("salamander"), QStringLiteral("piano")}},
         {QStringLiteral("guitar"), {QStringLiteral("ample guitar"), QStringLiteral("electri6ity"), QStringLiteral("shreddage"),
-                                    QStringLiteral("strum"), QStringLiteral("guitar")}},
-        {QStringLiteral("lead"), {QStringLiteral("omnisphere"), QStringLiteral("serum"), QStringLiteral("vital"), QStringLiteral("sylenth"),
-                                  QStringLiteral("spire"), QStringLiteral("pigments"), QStringLiteral("massive"), QStringLiteral("diva"),
-                                  QStringLiteral("nexus")}},
-        {QStringLiteral("backing"), {QStringLiteral("omnisphere"), QStringLiteral("nexus"), QStringLiteral("pigments"), QStringLiteral("serum"),
-                                     QStringLiteral("vital")}},
+                                    QStringLiteral("strum"), QStringLiteral("meta steel guitar"), QStringLiteral("meta nylon guitar"),
+                                    QStringLiteral("guitar")}},
+        {QStringLiteral("other"), {QStringLiteral("vsco"), QStringLiteral("orchestra"), QStringLiteral("strings"),
+                                   QStringLiteral("halion sonic"), QStringLiteral("omnisphere"), QStringLiteral("erhu"),
+                                   QStringLiteral("guzheng")}},
+        {QStringLiteral("lead"), {QStringLiteral("omnisphere"), QStringLiteral("serum"), QStringLiteral("vital"), QStringLiteral("twin 3"),
+                                  QStringLiteral("twin 2"), QStringLiteral("halion sonic"), QStringLiteral("retrologue"),
+                                  QStringLiteral("padshop"), QStringLiteral("sylenth"), QStringLiteral("spire"), QStringLiteral("pigments"),
+                                  QStringLiteral("massive"), QStringLiteral("diva"), QStringLiteral("nexus")}},
+        {QStringLiteral("backing"), {QStringLiteral("omnisphere"), QStringLiteral("padshop"), QStringLiteral("halion sonic"),
+                                     QStringLiteral("nexus"), QStringLiteral("pigments"), QStringLiteral("serum"),
+                                     QStringLiteral("vital"), QStringLiteral("twin 3")}},
     };
     std::map<QString, chost::PluginEntry> out;
     for (const auto& [key, words] : wanted)
     {
         for (const QString& word : words)
         {
-            auto it = std::find_if(plugins.begin(), plugins.end(), [&](const chost::PluginEntry& e) {
-                const QString name = QString::fromStdString(e.name);
-                return e.isSynth && !isEmptySampler(name) && name.toLower().contains(word);
-            });
-            if (it != plugins.end())
+            const chost::PluginEntry* best = nullptr;
+            int bestRank = -1;
+            for (const chost::PluginEntry& e : plugins)
             {
-                out[key] = *it;
+                const QString name = QString::fromStdString(e.name);
+                if (!isInstrumentPlugin(e) || isEmptySampler(name) || !name.toLower().contains(word))
+                    continue;
+                const int rank = formatRank(e.format);
+                if (rank > bestRank)
+                {
+                    best = &e;
+                    bestRank = rank;
+                }
+            }
+            if (best != nullptr)
+            {
+                out[key] = *best;
                 break;
             }
         }

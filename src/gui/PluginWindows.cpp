@@ -1,5 +1,7 @@
 #include "PluginWindows.h"
 
+#include "Instruments.h"
+
 #include <QCheckBox>
 #include <QDialogButtonBox>
 #include <QDir>
@@ -150,12 +152,14 @@ void fillPluginTree(QTreeWidget* tree, const std::vector<chost::PluginEntry>& pl
     tree->clear();
     for (const chost::PluginEntry& e : plugins)
     {
+        const bool synth = instruments::isInstrumentPlugin(e);
         auto* item = new QTreeWidgetItem(tree);
         item->setText(0, QString::fromStdString(e.name));
-        item->setText(1, QString::fromStdString(e.format) + (e.isSynth ? QStringLiteral(" · 乐器") : QString()));
+        item->setText(1, QString::fromStdString(e.format) + (synth ? QStringLiteral(" · 乐器") : QString()));
         item->setText(2, QString::fromStdString(e.maker));
         item->setToolTip(0, QString::fromStdString(e.spec));
         item->setData(0, Qt::UserRole, QString::fromStdString(e.spec));
+        item->setData(0, Qt::UserRole + 1, synth);
     }
     tree->setSortingEnabled(true);
 }
@@ -195,7 +199,8 @@ PluginPicker::PluginPicker(const std::vector<chost::PluginEntry>& plugins, QWidg
         // instruments, and VST files not identified yet (they might be one)
         std::vector<chost::PluginEntry> shown;
         for (const chost::PluginEntry& e : plugins)
-            if (e.isSynth || (e.category.empty() && (e.format == "VST2" || e.format == "VST3")))
+            if (instruments::isInstrumentPlugin(e)
+                || (e.category.empty() && !instruments::isEffectShell(e) && (e.format == "VST2" || e.format == "VST3")))
                 shown.push_back(e);
         fillPluginTree(fList, shown);
     }

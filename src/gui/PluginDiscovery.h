@@ -24,6 +24,7 @@ public:
     std::vector<chost::PluginEntry> resolve(const std::vector<chost::PluginEntry>& files) const;
     // Discovers the files not known yet; progress() for each, finished() at the end.
     void start(const std::vector<chost::PluginEntry>& files);
+    void clearFailed();
     bool isRunning() const { return fCurrent >= 0; }
 
 signals:
@@ -32,7 +33,7 @@ signals:
 
 private:
     void next();
-    void onFinished();
+    void onFinished(int exitCode, QProcess::ExitStatus exitStatus);
     QString keyOf(const chost::PluginEntry& file) const;
     bool known(const chost::PluginEntry& file) const;
     void save() const;
@@ -42,6 +43,8 @@ private:
     int fCurrent = -1;
     int fTotal = 0;
     bool fWin32 = false; // second try with the 32-bit tool
+    bool fTimedOut = false;
+    bool fFailedToStart = false;
     QProcess fProcess;
     QTimer* fTimeout = nullptr;
 };

@@ -696,7 +696,8 @@ QWidget* MainWindow::buildBrowser()
 
     connect(fSearch, &QLineEdit::textChanged, this, [this](const QString& text) { filterPluginTree(fBrowser, text); });
     connect(fBrowser, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem* item) {
-        addPluginSpec(item->data(0, Qt::UserRole).toString());
+        if (item != nullptr)
+            activateBrowserPlugin(item->data(0, Qt::UserRole).toString(), item->data(0, Qt::UserRole + 1).toBool());
     });
     connect(folders, &QPushButton::clicked, this, &MainWindow::editPluginFolders);
     connect(rescan, &QPushButton::clicked, this, &MainWindow::rescanPlugins);
@@ -1295,7 +1296,7 @@ int MainWindow::addAudioTrack(const QString& path, const QString& name)
     return track;
 }
 
-int MainWindow::addMidiTrack(const QString& path, const QString& name, const QString& role)
+int MainWindow::addMidiTrack(const QString& path, const QString& name, const QString& role, bool safeBundled)
 {
     QString trackName = name;
     chost::MidiClip midi;
@@ -1321,7 +1322,9 @@ int MainWindow::addMidiTrack(const QString& path, const QString& name, const QSt
         showError(QStringLiteral("无法打开 MIDI 文件：%1\n\n%2").arg(path, error));
         return -1;
     }
-    if (!loadInstrument(track, instruments::choiceFor(QString::fromStdString(fSession.tracks()[track].role))))
+    const auto choice = safeBundled ? instruments::Choice{instruments::bundledSpec(), QStringLiteral("TimGM6mb"), {}}
+                                    : instruments::choiceFor(QString::fromStdString(fSession.tracks()[track].role));
+    if (!loadInstrument(track, choice))
         statusBar()->showMessage(QStringLiteral("没有加载到乐器，请在检查器里选择一个乐器"), 8000);
     if (first && readable && midi.tempo > 0.0 && std::abs(midi.tempo - fSession.tempo()) > 0.01)
     {
@@ -1401,6 +1404,8 @@ bool MainWindow::loadInstrument(int track, const instruments::Choice& choice)
 void MainWindow::applyInstruments()
 {
     History::Group step(*fHistory, QStringLiteral("换上设置的乐器"));
+    if (fHost.isPlaying())
+        stop();
     closeEditors();
     int changed = 0;
     const int count = static_cast<int>(fSession.tracks().size());
@@ -1412,10 +1417,13 @@ void MainWindow::applyInstruments()
         const instruments::Choice choice = instruments::choiceFor(QString::fromStdString(t.role));
         if (choice.spec.toStdString() == t.instrumentSpec && choice.state.isEmpty())
             continue;
-        statusBar()->showMessage(QStringLiteral("正在加载 %1…").arg(choice.name));
+        statusBar()->showMessage(QStringLiteral("正在依次挂载真实音源：%1…").arg(choice.name));
+        fHost.idle();
         QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
         if (loadInstrument(i, choice))
             ++changed;
+        fHost.idle();
+        QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
     }
     const int keep = fSelected;
     refreshTracks();
@@ -1998,6 +2006,94 @@ void MainWindow::addInsert()
     PluginPicker picker(fPlugins, this);
     if (picker.exec() == QDialog::Accepted && !picker.selectedSpec().isEmpty())
         addPluginSpec(picker.selectedSpec());
+}
+
+bool MainWindow::activateBrowserPlugin(const QString& spec, bool isSynth)
+{
+    if (spec.isEmpty())
+        return false;
+    if (spec.startsWith(QLatin1String("sfz:"), Qt::CaseInsensitive)
+        || spec.startsWith(QLatin1String("sf2:"), Qt::CaseInsensitive))
+        isSynth = true;
+    QString pluginName = QFileInfo(spec.section(QLatin1Char(':'), 1).section(QLatin1Char('#'), 0, 0)).completeBaseName();
+    for (const chost::PluginEntry& e : fPlugins)
+    {
+        if (QString::fromStdString(e.spec) == spec)
+        {
+            isSynth = instruments::isInstrumentPlugin(e);
+            if (!e.name.empty())
+                pluginName = QString::fromStdString(e.name);
+            break;
+        }
+    }
+    if (!isSynth)
+        return addPluginSpec(spec);
+
+    closeEditors();
+    const std::vector<chost::Track>& tracks = fSession.tracks();
+    const bool onInstrumentTrack = fSelected >= 0 && fSelected < static_cast<int>(tracks.size())
+                                   && tracks[static_cast<size_t>(fSelected)].kind == chost::TrackKind::Instrument;
+    if (onInstrumentTrack)
+    {
+        QApplication::setOverrideCursor(Qt::WaitCursor);
+        const bool ok = fSession.setInstrument(fSelected, spec.toStdString());
+        QApplication::restoreOverrideCursor();
+        if (!ok)
+        {
+            showError(QStringLiteral("加载乐器失败：%1\n\n%2").arg(spec, QString::fromStdString(fSession.lastError())));
+            refreshTracks();
+            return false;
+        }
+        const int keep = fSelected;
+        refreshTracks();
+        selectTrack(keep);
+        fHistory->record(QStringLiteral("换乐器"));
+    }
+    else
+    {
+        const int track = fSession.addTrack(pluginName.toStdString(), chost::TrackKind::Instrument);
+        if (track < 0)
+        {
+            showError(QStringLiteral("无法添加乐器轨：%1").arg(QString::fromStdString(fSession.lastError())));
+            return false;
+        }
+        QApplication::setOverrideCursor(Qt::WaitCursor);
+        const bool ok = fSession.setInstrument(track, spec.toStdString());
+        QApplication::restoreOverrideCursor();
+        if (!ok)
+        {
+            fSession.removeTrack(track);
+            refreshTracks();
+            showError(QStringLiteral("加载乐器失败：%1\n\n%2").arg(spec, QString::fromStdString(fSession.lastError())));
+            return false;
+        }
+        fSelected = track;
+        refreshTracks();
+        selectTrack(track);
+        fHistory->record(QStringLiteral("添加乐器轨：%1").arg(pluginName));
+    }
+
+    const int inst = (fSelected >= 0 && fSelected < static_cast<int>(fSession.tracks().size()))
+                         ? fSession.tracks()[static_cast<size_t>(fSelected)].instrument
+                         : -1;
+    if (inst >= 0)
+    {
+        const chost::RackSlot slot = fHost.slot(static_cast<uint>(inst));
+        const QString slotName = QString::fromStdString(slot.name);
+        if (instruments::isEmptySampler(slotName) && slot.hasCustomUi)
+        {
+            editInstrument();
+            statusBar()->showMessage(QStringLiteral("已挂载采样器 %1：请在弹出的界面中选择具体音色库，再点检查器“记住这个音色”").arg(slotName),
+                                     8000);
+        }
+        else
+        {
+            statusBar()->showMessage(
+                QStringLiteral("已将音源 %1 挂载到乐器轨「%2」").arg(slotName, QString::fromStdString(fSession.tracks()[static_cast<size_t>(fSelected)].name)),
+                6000);
+        }
+    }
+    return true;
 }
 
 bool MainWindow::addPluginSpec(const QString& spec)
@@ -2639,7 +2735,7 @@ RemasterDialog* MainWindow::autoRemaster(int trackIndex, bool autoStart)
         if (role == QLatin1String("bass")) label = QStringLiteral("贝斯 (MIDI)");
         else if (role == QLatin1String("piano")) label = QStringLiteral("钢琴 (MIDI)");
         else if (role == QLatin1String("guitar")) label = QStringLiteral("吉他 (MIDI)");
-        addMidiTrack(path, label, role);
+        addMidiTrack(path, label, role, /*safeBundled=*/true);
         refreshTracks();
     });
 
@@ -2671,7 +2767,7 @@ RemasterDialog* MainWindow::autoRemaster(int trackIndex, bool autoStart)
             }
             refreshTracks();
             refreshMixState();
-            statusBar()->showMessage(QStringLiteral("🎉 全自动顶级母带重制全部完成！已导出至桌面：%1").arg(masterPath), 15000);
+            statusBar()->showMessage(QStringLiteral("🎉 全自动顶级母带重制全部完成！已导出至桌面：%1（可随时点 AI → MIDI 轨全部换成真实音源）").arg(masterPath), 15000);
         }
     });
 
@@ -2711,7 +2807,7 @@ RemasterDialog* MainWindow::autoRemaster(int trackIndex, bool autoStart)
             QString role = mf;
             if (role.endsWith(QStringLiteral(".mid"), Qt::CaseInsensitive))
                 role.chop(4);
-            addMidiTrack(fullPath, role + QStringLiteral(" (MIDI)"), role);
+            addMidiTrack(fullPath, role + QStringLiteral(" (MIDI)"), role, /*safeBundled=*/true);
         }
 
         if (!masterPath.isEmpty() && QFileInfo::exists(masterPath))
@@ -3093,6 +3189,7 @@ void MainWindow::editPluginFolders()
 
 void MainWindow::rescanPlugins()
 {
+    fDiscovery->clearFailed();
     QApplication::setOverrideCursor(Qt::WaitCursor);
     fPluginFiles = chost::scanPlugins();
     QApplication::restoreOverrideCursor();

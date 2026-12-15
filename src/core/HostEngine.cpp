@@ -152,6 +152,55 @@ static void scanFiles(std::vector<PluginEntry>& out, PluginType type, const char
     }
 }
 
+static void scanSoundBanks(std::vector<PluginEntry>& out)
+{
+    std::vector<std::string> dirs = gExtraFolders;
+    for (const std::string& d : splitPath(env("CHOST_SOUNDBANK_PATH")))
+        if (std::find(dirs.begin(), dirs.end(), d) == dirs.end())
+            dirs.push_back(d);
+#ifdef _WIN32
+    const std::string defaultDir = "D:\\AI_Models\\soundbanks";
+    if (std::find(dirs.begin(), dirs.end(), defaultDir) == dirs.end())
+        dirs.push_back(defaultDir);
+#endif
+    for (const std::string& dirName : dirs)
+    {
+        std::error_code ec;
+        const fs::path dir = fs::u8path(dirName);
+        if (!fs::is_directory(dir, ec))
+            continue;
+
+        for (auto it = fs::recursive_directory_iterator(dir, fs::directory_options::skip_permission_denied, ec);
+             it != fs::recursive_directory_iterator(); it.increment(ec))
+        {
+            if (ec)
+                break;
+            if (!it->is_regular_file(ec))
+                continue;
+            const fs::path& p = it->path();
+            std::string ext = p.extension().string();
+            std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return std::tolower(c); });
+            if (ext != ".sfz" && ext != ".sf2")
+                continue;
+
+            PluginEntry e;
+            e.spec = (ext == ".sfz" ? "sfz:" : "sf2:") + p.u8string();
+            if (std::any_of(out.begin(), out.end(), [&](const PluginEntry& o) { return o.spec == e.spec; }))
+                continue;
+            e.format = ext == ".sfz" ? "SFZ" : "SF2";
+            e.name = p.stem().u8string();
+            const std::string parentName = p.parent_path().filename().u8string();
+            e.maker = parentName.empty() ? "SFZ Soundbank" : parentName;
+            e.audioIns = 0;
+            e.audioOuts = 2;
+            e.midiIns = 1;
+            e.isSynth = true;
+            e.category = "synth";
+            out.push_back(std::move(e));
+        }
+    }
+}
+
 std::vector<PluginEntry> scanPlugins()
 {
     std::vector<PluginEntry> out;
@@ -162,6 +211,7 @@ std::vector<PluginEntry> scanPlugins()
 #else
     scanFiles(out, PLUGIN_VST2, "VST2", "vst2:", {".so"});
 #endif
+    scanSoundBanks(out);
     std::sort(out.begin(), out.end(), [](const PluginEntry& a, const PluginEntry& b) { return a.name < b.name; });
     return out;
 }

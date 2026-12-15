@@ -19,7 +19,7 @@ InstrumentDialog::InstrumentDialog(const std::vector<chost::PluginEntry>& plugin
     setWindowTitle(QStringLiteral("乐器设置"));
     resize(620, 520);
     for (const chost::PluginEntry& e : plugins)
-        if (e.isSynth)
+        if (instruments::isInstrumentPlugin(e))
             fSynths.push_back(e);
 
     auto* layout = new QVBoxLayout(this);
@@ -88,9 +88,13 @@ void InstrumentDialog::fill()
         for (const chost::PluginEntry& e : fSynths)
         {
             const QString name = QString::fromStdString(e.name);
-            box->addItem(instruments::isEmptySampler(name) ? QStringLiteral("%1（需要先选音色）").arg(name)
-                                                            : QStringLiteral("%1 · %2").arg(name, QString::fromStdString(e.maker)),
-                         QString::fromStdString(e.spec));
+            const QString fmt = QString::fromStdString(e.format);
+            const QString maker = QString::fromStdString(e.maker);
+            const QString label = instruments::isEmptySampler(name)
+                                      ? QStringLiteral("%1 (%2 · 需要先选音色)").arg(name, fmt)
+                                      : (maker.isEmpty() ? QStringLiteral("%1 (%2)").arg(name, fmt)
+                                                         : QStringLiteral("%1 · %2 (%3)").arg(name, maker, fmt));
+            box->addItem(label, QString::fromStdString(e.spec));
         }
         int index = 0;
         if (!current.spec.isEmpty())

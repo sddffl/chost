@@ -63,12 +63,18 @@ PluginDiscovery::PluginDiscovery(QObject* parent)
     fTimeout = new QTimer(this);
     fTimeout->setSingleShot(true);
     // some plugins (big sample libraries, shells) take a while, a hung one is given up on
-    fTimeout->setInterval(90000);
-    connect(fTimeout, &QTimer::timeout, this, [this] { fProcess.kill(); });
-    connect(&fProcess, &QProcess::finished, this, &PluginDiscovery::onFinished);
+    fTimeout->setInterval(120000);
+    connect(fTimeout, &QTimer::timeout, this, [this] {
+        fTimedOut = true;
+        fProcess.kill();
+    });
+    connect(&fProcess, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this, &PluginDiscovery::onFinished);
     connect(&fProcess, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
         if (error == QProcess::FailedToStart)
-            onFinished();
+        {
+            fFailedToStart = true;
+            onFinished(-1, QProcess::CrashExit);
+        }
     });
 }
 
@@ -111,6 +117,22 @@ std::vector<chost::PluginEntry> PluginDiscovery::resolve(const std::vector<chost
     return out;
 }
 
+void PluginDiscovery::clearFailed()
+{
+    bool removed = false;
+    const QStringList keys = fCache.keys();
+    for (const QString& key : keys)
+    {
+        if (fCache.value(key).toObject().value(QStringLiteral("plugins")).toArray().isEmpty())
+        {
+            fCache.remove(key);
+            removed = true;
+        }
+    }
+    if (removed)
+        save();
+}
+
 void PluginDiscovery::start(const std::vector<chost::PluginEntry>& files)
 {
     if (isRunning() || chost::discoveryTool().empty())
@@ -134,12 +156,14 @@ void PluginDiscovery::next()
     QStringList args;
     for (const std::string& a : chost::discoveryArguments(file))
         args << QString::fromStdString(a);
+    fTimedOut = false;
+    fFailedToStart = false;
     fProcess.setProcessChannelMode(QProcess::MergedChannels);
     fProcess.start(QString::fromStdString(chost::discoveryTool(fWin32)), args);
     fTimeout->start();
 }
 
-void PluginDiscovery::onFinished()
+void PluginDiscovery::onFinished(int exitCode, QProcess::ExitStatus exitStatus)
 {
     fTimeout->stop();
     if (fCurrent < 0)
@@ -156,11 +180,15 @@ void PluginDiscovery::onFinished()
         return;
     }
 
-    QJsonArray plugins;
-    for (const chost::PluginEntry& e : found)
-        plugins.append(toJson(e));
-    fCache.insert(keyOf(file), QJsonObject{{QStringLiteral("stamp"), stampOf(file)}, {QStringLiteral("plugins"), plugins}});
-    save();
+    // Never poison the cache with an empty list if discovery timed out, crashed, or was killed
+    if (!found.empty() || (!fTimedOut && !fFailedToStart && exitStatus == QProcess::NormalExit && exitCode == 0))
+    {
+        QJsonArray plugins;
+        for (const chost::PluginEntry& e : found)
+            plugins.append(toJson(e));
+        fCache.insert(keyOf(file), QJsonObject{{QStringLiteral("stamp"), stampOf(file)}, {QStringLiteral("plugins"), plugins}});
+        save();
+    }
 
     fWin32 = false;
     if (++fCurrent < fTotal)

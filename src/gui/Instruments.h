@@ -42,4 +42,10 @@ std::map<QString, chost::PluginEntry> autoMatch(const std::vector<chost::PluginE
 // Plugins that load empty and only make sound once a library is chosen inside them.
 bool isEmptySampler(const QString& name);
 
+// Multi-effect wrappers that masquerade as synths (e.g. FX-Omnisphere.dll / .vst3).
+bool isEffectShell(const chost::PluginEntry& entry);
+
+// True if this plugin is a real playable instrument (synth / soundbank, not an FX wrapper).
+bool isInstrumentPlugin(const chost::PluginEntry& entry);
+
 } // namespace instruments
