@@ -54,19 +54,21 @@ def _patch_download():
         def patched(self, url, output_path):
             if os.path.isfile(output_path):
                 return
-            urls_to_try = [url]
-            if "github.com" in url:
-                urls_to_try.append("https://ghproxy.net/" + url)
-                urls_to_try.append("https://mirror.ghproxy.com/" + url)
-
-            last_err = None
-            for u in urls_to_try:
-                try:
-                    return orig_download(self, u, output_path)
-                except Exception as e:
-                    last_err = e
-            if last_err:
-                raise last_err
+            try:
+                return orig_download(self, url, output_path)
+            except RuntimeError:
+                # 404 / missing asset in upstream repo: let Separator's except RuntimeError fallback try the secondary repo
+                raise
+            except Exception as orig_err:
+                if "github.com" in url:
+                    for prefix in ("https://ghproxy.net/", "https://mirror.ghproxy.com/"):
+                        try:
+                            return orig_download(self, prefix + url, output_path)
+                        except RuntimeError:
+                            raise
+                        except Exception:
+                            pass
+                raise orig_err
 
         Separator.download_file_if_not_exists = patched
     except Exception:
@@ -93,6 +95,7 @@ LABELS = {
 
 DEMUCS_4 = "htdemucs_ft.yaml"
 DEMUCS_6 = "htdemucs_6s.yaml"
+VOCAL_ROFORMER = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
 DRUMSEP = "MDX23C-DrumSep-aufr33-jarredou.ckpt"
 KARAOKE = "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt"
 
@@ -142,12 +145,21 @@ def check():
 
 
 class Runner:
-    def __init__(self, out_dir, model_dir, base):
+    def __init__(self, out_dir, model_dir, base, sample_rate=44100):
         from audio_separator.separator import Separator
 
+        env_model_dir = os.environ.get("AUDIO_SEPARATOR_MODEL_DIR")
+        if env_model_dir:
+            os.makedirs(env_model_dir, exist_ok=True)
         self.out_dir = out_dir
         self.base = base
-        self.separator = Separator(output_dir=out_dir, model_file_dir=model_dir, output_format="WAV")
+        self.separator = Separator(
+            output_dir=out_dir,
+            model_file_dir=model_dir,
+            output_format="WAV",
+            sample_rate=sample_rate,
+            use_soundfile=True,
+        )
         self.loaded = None
 
     def run(self, model, path):
@@ -173,16 +185,71 @@ class Runner:
         return target
 
 
+def _safe_remove(path):
+    try:
+        if path and os.path.exists(path):
+            os.remove(path)
+    except OSError:
+        pass
+
+
 def separate(args):
+    import numpy as np
+    import soundfile as sf
+
     os.makedirs(args.out, exist_ok=True)
     base = re.sub(r"[^A-Za-z0-9_-]+", "_", os.path.splitext(os.path.basename(args.input))[0]).strip("_") or "song"
     model_dir = args.model_dir or os.path.join(os.path.expanduser("~"), ".chost", "models")
     os.makedirs(model_dir, exist_ok=True)
 
+    try:
+        input_sr = int(sf.info(args.input).samplerate)
+    except Exception:
+        input_sr = 44100
+
     progress(2, "loading the separation model (the first run downloads it)")
-    runner = Runner(args.out, model_dir, base)
-    progress(5, "separating instruments")
-    main = runner.run(DEMUCS_4 if args.level == "basic" else DEMUCS_6, args.input)
+    runner = Runner(args.out, model_dir, base, sample_rate=input_sr)
+
+    if args.level == "basic":
+        progress(5, "separating instruments")
+        main = runner.run(DEMUCS_4, args.input)
+        for name, path in main.items():
+            runner.keep(name, path)
+        progress(100, "done")
+        return
+
+    # Use high-SDR BS-RoFormer first at native sample rate so vocals keep full high-frequency air
+    progress(5, "extracting studio-grade vocal stem (BS-RoFormer)")
+    roformer_vocals = None
+    instrumental = None
+    try:
+        roformer_out = runner.run(VOCAL_ROFORMER, args.input)
+        roformer_vocals = roformer_out.get("vocals")
+        for k, v in roformer_out.items():
+            if k in ("instrumental", "no_vocals"):
+                instrumental = v
+                break
+    except Exception as e:
+        say("WARN", f"BS-RoFormer unavailable ({e}), falling back to Demucs vocals")
+
+    progress(22, "separating instruments")
+    if roformer_vocals and instrumental:
+        main = runner.run(DEMUCS_6, instrumental)
+        _safe_remove(main.pop("vocals", None))
+        _safe_remove(instrumental)
+        main["vocals"] = roformer_vocals
+    else:
+        _safe_remove(roformer_vocals)
+        _safe_remove(instrumental)
+        main = runner.run(DEMUCS_6, args.input)
+        if args.level == "finest":
+            ft = runner.run(DEMUCS_4, args.input)
+            if "vocals" in ft:
+                _safe_remove(main.get("vocals"))
+                main["vocals"] = ft["vocals"]
+            for k, v in ft.items():
+                if k != "vocals":
+                    _safe_remove(v)
 
     if args.level != "finest":
         for name, path in main.items():
@@ -200,10 +267,31 @@ def separate(args):
     if drums:
         for name, path in runner.run(DRUMSEP, drums).items():
             runner.keep(name, path)
+
     progress(80, "splitting lead and backing vocals")
     if vocals:
-        for name, path in runner.run(KARAOKE, vocals).items():
-            runner.keep("lead" if name == "vocals" else "backing", path)
+        k_out = runner.run(KARAOKE, vocals)
+        lead_raw = k_out.get("vocals")
+        backing_raw = None
+        for k, v in k_out.items():
+            if k != "vocals":
+                backing_raw = v
+                break
+
+        # Solo-vocal backing noise gate: prevent double-network muffling & sibilance leakage on solo tracks
+        if lead_raw and backing_raw and os.path.exists(backing_raw):
+            v_data, v_sr = sf.read(vocals, dtype="float32", always_2d=True)
+            b_data, b_sr = sf.read(backing_raw, dtype="float32", always_2d=True)
+            rms_v = float(np.sqrt(np.mean(v_data ** 2)))
+            rms_b = float(np.sqrt(np.mean(b_data ** 2)))
+            if rms_b < 0.055 * max(rms_v, 1e-9):
+                shutil.copy2(vocals, lead_raw)
+                sf.write(backing_raw, np.zeros_like(v_data), v_sr, subtype="PCM_24")
+
+        if lead_raw:
+            runner.keep("lead", lead_raw)
+        if backing_raw:
+            runner.keep("backing", backing_raw)
     progress(100, "done")
 
 

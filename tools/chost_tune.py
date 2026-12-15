@@ -483,72 +483,169 @@ def apply_custom_curve(pitch, shift, hop_s, spec):
 
 
 def pitch_marks(mono, sr, period):
-    """Analysis marks: one per pitch period on the waveform's peaks where voiced, every 5 ms elsewhere.
+    """Analysis marks: one per pitch period aligned on consistent-polarity glottal pulses where voiced,
+    every 5 ms elsewhere.
 
     period: samples per period at every sample, 0 where unvoiced."""
     from scipy.signal import butter, sosfiltfilt
 
-    lowpassed = sosfiltfilt(butter(2, 900.0, fs=sr, output="sos"), mono)
-    step = int(sr * 0.005)
+    lowpassed = sosfiltfilt(butter(2, min(900.0, sr * 0.4), fs=sr, output="sos"), mono)
+    v_mask = period > 0
+    if v_mask.any():
+        pos = float(np.percentile(lowpassed[v_mask], 98))
+        neg = abs(float(np.percentile(lowpassed[v_mask], 2)))
+        pol = 1.0 if pos >= 0.9 * neg else -1.0
+    else:
+        pol = 1.0
+    sig = pol * lowpassed
+
+    step = max(1, int(sr * 0.005))
     marks = []
     t = 0
     n = len(mono)
+    prev_voiced_mark = -1
     while t < n:
         p = period[t]
         if p > 0:
-            # the strongest peak near where one period on should be, so the grains all start on a pulse
-            lo, hi = max(0, int(t - 0.2 * p)), min(n, int(t + 0.2 * p) + 1)
-            if marks and marks[-1] < t:
-                peak = lo + int(np.argmax(np.abs(lowpassed[lo:hi])))
-                t = max(peak, marks[-1] + int(0.5 * p))
+            lo, hi = max(0, int(round(t - 0.22 * p))), min(n, int(round(t + 0.22 * p)) + 1)
+            if hi > lo:
+                if prev_voiced_mark >= 0 and (t - prev_voiced_mark) < 1.8 * p and (hi - lo) >= 3:
+                    # Combine single-polarity glottal pulse height with similarity to previous pulse
+                    half_sim = max(2, min(int(0.18 * p), prev_voiced_mark, n - hi))
+                    if prev_voiced_mark >= half_sim and lo >= half_sim and hi + half_sim <= n:
+                        ref = lowpassed[prev_voiced_mark - half_sim : prev_voiced_mark + half_sim + 1]
+                        ref_norm = float(np.sqrt(np.dot(ref, ref))) + 1e-12
+                        scores = np.empty(hi - lo, dtype=np.float64)
+                        sig_scale = float(np.max(np.abs(sig[lo:hi]))) + 1e-12
+                        for idx_c, cand in enumerate(range(lo, hi)):
+                            win_c = lowpassed[cand - half_sim : cand + half_sim + 1]
+                            sim = float(np.dot(win_c, ref)) / (ref_norm * (float(np.sqrt(np.dot(win_c, win_c))) + 1e-12))
+                            scores[idx_c] = (sig[cand] / sig_scale) + 0.65 * sim
+                        peak = lo + int(np.argmax(scores))
+                    else:
+                        peak = lo + int(np.argmax(sig[lo:hi]))
+                else:
+                    peak = lo + int(np.argmax(sig[lo:hi]))
+                if marks and peak <= marks[-1]:
+                    peak = t
+                if prev_voiced_mark >= 0 and (t - prev_voiced_mark) < 1.8 * p:
+                    min_sep = prev_voiced_mark + int(0.55 * p)
+                    if peak < min_sep:
+                        peak = min(n - 1, max(t, min_sep))
+                t = peak
             marks.append(t)
-            t = int(t + p)
+            prev_voiced_mark = t
+            p_here = period[t] if period[t] > 0 else p
+            t = max(t + 1, int(round(t + p_here)))
         else:
             marks.append(t)
+            prev_voiced_mark = -1
             t += step
     return np.asarray(marks, dtype=np.int64)
 
 
 def psola(audio, sr, marks, voiced_at, ratio_at):
-    """Time-domain PSOLA: the grains around the analysis marks, laid down every period / ratio.
+    """Time-domain PSOLA processed strictly per contiguous voiced stretch so consonants/breaths stay
+    bit-identical and pointer resets never collide across voiced/unvoiced boundaries.
 
-    audio: (samples, channels). voiced_at, ratio_at: per sample."""
-    n = len(audio)
-    out = np.zeros_like(audio)
-    weight = np.zeros(n)
+    audio: (samples, channels) or (samples,). voiced_at, ratio_at: per sample."""
+    was_1d = audio.ndim == 1
+    if was_1d:
+        audio_2d = audio[:, None]
+    else:
+        audio_2d = audio
+
+    n, n_ch = audio_2d.shape
+    out = audio_2d.copy()
+    if len(marks) < 2 or n == 0:
+        return out[:, 0] if was_1d else out
+
     left = np.diff(marks, prepend=marks[0] - (marks[1] - marks[0] if len(marks) > 1 else 1))
     right = np.diff(marks, append=marks[-1] + (marks[-1] - marks[-2] if len(marks) > 1 else 1))
     left = np.maximum(left, 1)
     right = np.maximum(right, 1)
-    s = float(marks[0])
-    i = 0
-    while s < n:
-        # the analysis mark nearest to where this grain goes
-        while i + 1 < len(marks) and abs(marks[i + 1] - s) <= abs(marks[i] - s):
-            i += 1
-        a = int(marks[i])
-        if voiced_at[a]:
-            r = float(ratio_at[min(int(s), n - 1)])
+
+    kw = max(3, int(round(0.012 * sr)) | 1)
+    kern = np.hanning(kw + 2)[1:-1]
+    kern /= kern.sum()
+
+    runs = np.flatnonzero(np.diff(np.concatenate([[0], voiced_at.astype(np.int8), [0]])))
+    for vs, ve in zip(runs[::2], runs[1::2]):
+        if ve - vs < 16 or np.max(np.abs(ratio_at[vs:ve] - 1.0)) < 1e-4:
+            continue
+
+        m_lo = max(0, int(np.searchsorted(marks, vs)) - 1)
+        m_hi = min(len(marks), int(np.searchsorted(marks, ve)) + 1)
+        if m_hi - m_lo < 2:
+            continue
+
+        pad_samp = int(sr * 0.04)
+        buf_lo = max(0, int(marks[m_lo]) - pad_samp)
+        buf_hi = min(n, int(marks[m_hi - 1]) + pad_samp)
+        L = buf_hi - buf_lo
+        if L <= 0:
+            continue
+
+        v_acc = np.zeros((L, n_ch), dtype=np.float64)
+        w_acc = np.zeros(L, dtype=np.float64)
+
+        s = float(marks[m_lo])
+        s_end = float(marks[m_hi - 1])
+        i = m_lo
+        while s <= s_end:
+            while i + 1 < m_hi and abs(marks[i + 1] - s) <= abs(marks[i] - s):
+                i += 1
+            a = int(marks[i])
+            r_idx = min(max(int(round(s)), vs), ve - 1)
+            r = float(ratio_at[r_idx])
+            r = max(0.5, min(2.0, r))
+
+            T_loc = 0.5 * (float(left[i]) + float(right[i]))
+            half_w = max(4, int(round(T_loc * max(1.0, 1.0 / r))))
+            c = int(round(s))
+
+            # Overlap inside audio_2d around `a` and inside local [buf_lo, buf_hi) around `c`
+            k_min = max(-half_w + 1, -a, buf_lo - c)
+            k_max = min(half_w, n - a, buf_hi - c)
+            if k_max > k_min:
+                k = np.arange(k_min, k_max, dtype=np.float64)
+                w = 0.5 + 0.5 * np.cos(np.pi * k / float(half_w))
+                v_acc[(c + k_min - buf_lo) : (c + k_max - buf_lo)] += audio_2d[(a + k_min) : (a + k_max)] * w[:, None]
+                w_acc[(c + k_min - buf_lo) : (c + k_max - buf_lo)] += w
+
+            step_s = max(1.0, T_loc / r)
+            s += step_s
+
+        s0 = vs - buf_lo
+        s1 = ve - buf_lo
+        if s1 <= s0 or s0 < 0 or s1 > L:
+            continue
+        v_slice = v_acc[s0:s1]
+        w_slice = w_acc[s0:s1]
+        w_pad = np.pad(w_slice, (kw, kw), mode="edge")
+        w_smooth = np.convolve(w_pad, kern, mode="same")[kw:-kw]
+
+        covered = w_slice > 1e-3
+        shifted = audio_2d[vs:ve].astype(np.float64, copy=True)
+        shifted[covered] = v_slice[covered] / np.maximum(w_smooth[covered], 1e-3)[:, None]
+
+        # Seamless inner-edge raised-cosine crossfade strictly inside [vs, ve)
+        fade_len = min(int(0.008 * sr), (ve - vs) // 4)
+        if fade_len >= 2:
+            env = np.ones(ve - vs, dtype=np.float64)
+            ramp = 0.5 - 0.5 * np.cos(np.pi * (np.arange(fade_len) + 0.5) / float(fade_len))
+            env[:fade_len] = ramp
+            env[-fade_len:] = ramp[::-1]
+            blended = audio_2d[vs:ve] * (1.0 - env[:, None]) + shifted * env[:, None]
         else:
-            # nothing pitched: the grain goes back where it came from, so this stays the input exactly
-            r, s = 1.0, float(a)
-        # half a Hann either side: with ratio 1 neighbouring grains add up to exactly 1
-        widen = max(1.0, 1.0 / r)
-        lw, rw = int(left[i] * widen), int(right[i] * widen)
-        c = int(round(s))
-        lo, hi = max(0, a - lw, a - c), min(n, a + rw, a + n - c)
-        if hi > lo:
-            k = np.arange(lo, hi) - a
-            w = np.where(k < 0, 0.5 + 0.5 * np.cos(np.pi * k / lw), 0.5 + 0.5 * np.cos(np.pi * k / rw))
-            out[lo - a + c:hi - a + c] += audio[lo:hi] * w[:, None]
-            weight[lo - a + c:hi - a + c] += w
-        s += right[i] / r if r > 0 else right[i]
-        if s <= c: # never stand still
-            s = c + 1.0
-    covered = weight > 1e-3
-    out[covered] /= weight[covered, None]
-    out[~covered] = audio[~covered]
-    return out
+            blended = shifted
+
+        if out.dtype.kind == "i":
+            out[vs:ve] = np.round(blended).astype(out.dtype)
+        else:
+            out[vs:ve] = blended.astype(out.dtype)
+
+    return out[:, 0] if was_1d else out
 
 
 def encode(curve):

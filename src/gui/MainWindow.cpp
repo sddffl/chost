@@ -2700,8 +2700,26 @@ RemasterDialog* MainWindow::autoRemaster(int trackIndex, bool autoStart)
         statusBar()->showMessage(QStringLiteral("⚡ 步骤①完成：识别歌曲速度 %1 BPM，调性 %2").arg(bpm, 0, 'f', 1).arg(keyText(fSession.key())), 6000);
     });
 
+    auto muteSupersededGroups = [this] {
+        const std::vector<chost::Track>& ts = fSession.tracks();
+        bool hasLead = false;
+        bool hasSubDrum = false;
+        for (const chost::Track& t : ts)
+        {
+            if (t.role == "lead")
+                hasLead = true;
+            if (t.role == "kick" || t.role == "snare" || t.role == "toms" || t.role == "hh" || t.role == "ride" || t.role == "crash")
+                hasSubDrum = true;
+        }
+        for (size_t i = 0; i < ts.size(); ++i)
+        {
+            if ((hasLead && ts[i].role == "vocals") || (hasSubDrum && ts[i].role == "drums"))
+                fSession.setMuted(static_cast<int>(i), true);
+        }
+    };
+
     auto originalMuted = std::make_shared<bool>(false);
-    connect(fRemasterDialog, &RemasterDialog::stemReady, this, [this, target, originalMuted](const QString& id, const QString& label, const QString& path) {
+    connect(fRemasterDialog, &RemasterDialog::stemReady, this, [this, target, originalMuted, muteSupersededGroups](const QString& id, const QString& label, const QString& path) {
         if (!*originalMuted && target >= 0 && target < static_cast<int>(fSession.tracks().size()))
         {
             fSession.setMuted(target, true);
@@ -2711,9 +2729,11 @@ RemasterDialog* MainWindow::autoRemaster(int trackIndex, bool autoStart)
         if (track >= 0 && track < static_cast<int>(fSession.tracks().size()))
         {
             fSession.setRole(track, id.toStdString());
+            muteSupersededGroups();
             refreshTracks();
             refreshMixState();
-            queueAutoStrip(track);
+            if (!fSession.tracks()[static_cast<size_t>(track)].muted)
+                queueAutoStrip(track);
         }
     });
 
@@ -2771,7 +2791,7 @@ RemasterDialog* MainWindow::autoRemaster(int trackIndex, bool autoStart)
         }
     });
 
-    connect(fRemasterDialog, &RemasterDialog::importRequested, this, [this, target](const QString& masterPath, const QString& workDir) {
+    connect(fRemasterDialog, &RemasterDialog::importRequested, this, [this, target, muteSupersededGroups](const QString& masterPath, const QString& workDir) {
         History::Group step(*fHistory, QStringLiteral("AI 全自动重制与母带载入"));
         if (target >= 0 && target < static_cast<int>(fSession.tracks().size()))
             fSession.setMuted(target, true);
@@ -2780,6 +2800,7 @@ RemasterDialog* MainWindow::autoRemaster(int trackIndex, bool autoStart)
         if (stemsDir.exists())
         {
             const QStringList stemFiles = stemsDir.entryList(QStringList{QStringLiteral("*.wav")}, QDir::Files, QDir::Name);
+            std::vector<int> addedTracks;
             for (const QString& sf : stemFiles)
             {
                 const QString fullPath = stemsDir.filePath(sf);
@@ -2794,9 +2815,15 @@ RemasterDialog* MainWindow::autoRemaster(int trackIndex, bool autoStart)
                 {
                     if (fSession.tracks()[static_cast<size_t>(track)].role.empty())
                         fSession.setRole(track, label.toLower().toStdString());
-                    queueAutoStrip(track);
+                    addedTracks.push_back(track);
                 }
             }
+            muteSupersededGroups();
+            refreshTracks();
+            refreshMixState();
+            for (const int track : addedTracks)
+                if (track >= 0 && track < static_cast<int>(fSession.tracks().size()) && !fSession.tracks()[static_cast<size_t>(track)].muted)
+                    queueAutoStrip(track);
         }
 
         const QDir work(workDir);

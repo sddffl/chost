@@ -181,13 +181,34 @@ def share(lo, hi, index, count):
 
 
 def tune_vocals(stems, key, out_dir):
+    import numpy as np
+    import soundfile as sf
+
     tuned_stems = dict(stems)
-    roles = [r for r in ["lead", "vocals", "backing"] if r in stems and os.path.exists(stems[r])]
+    if "lead" in stems and os.path.exists(stems["lead"]):
+        roles = ["lead"]
+        if "backing" in stems and os.path.exists(stems["backing"]):
+            roles.append("backing")
+    elif "vocals" in stems and os.path.exists(stems["vocals"]):
+        roles = ["vocals"]
+    else:
+        roles = []
+
     for n, role in enumerate(roles):
         in_file = stems[role]
+        try:
+            info_data, _ = sf.read(in_file, dtype="float32", always_2d=True)
+            peak = float(np.max(np.abs(info_data)))
+            rms = float(np.sqrt(np.mean(info_data ** 2)))
+            if peak < 0.01 or rms < 1e-3:
+                log(f"跳过静音/纯漏音残留轨 {role}（peak={peak:.4f}, rms={rms:.5f}），保持干净")
+                continue
+        except Exception:
+            pass
+
         out_file = os.path.join(out_dir, f"tuned_{role}.wav")
-        strength = "0.90" if role == "backing" else "0.85"
-        speed = "35" # a 35 ms S-curve from one note's correction to the next: no steps
+        strength = "0.72" if role == "backing" else "0.65"
+        speed = "42" # 42 ms S-curve glide between notes for smooth, natural vocal phrasing
         cmd = [
             PYTHON_EXE,
             os.path.join(TOOLS_DIR, "chost_tune.py"),
@@ -196,9 +217,10 @@ def tune_vocals(stems, key, out_dir):
             "--key", key,
             "--scale", "smart",
             "--strength", strength,
-            "--speed", speed
+            "--speed", speed,
+            "--drift", "0.18"
         ]
-        code, lines = run_command(cmd, f"正在对 {role}（{'和声' if role == 'backing' else '主唱'}）进行智能修音（调性：{key}）...", span=share(50, 65, n, len(roles)))
+        code, lines = run_command(cmd, f"正在对 {role}（{'和声' if role == 'backing' else '主唱'}）进行高保真自然修音（调性：{key}）...", span=share(50, 65, n, len(roles)))
         if code == 0 and os.path.exists(out_file) and os.path.getsize(out_file) > 1000:
             tuned_stems[role] = out_file
             print(f"TUNED {role}\t{out_file}", flush=True)
@@ -263,8 +285,8 @@ PAIR = {"guitar": (-0.80, -0.50), "piano": (0.50, 0.80)} # a guitar and a piano 
 ALONE = (-0.65, 0.65)                                     # either one on its own
 VOLUMES = {"kick": 1.0, "snare": 1.0, "toms": 1.0, "hh": 1.0, "ride": 1.0, "crash": 1.0, "drums": 1.0,
            "bass": 0.95, "guitar": 0.85, "piano": 0.85, "other": 0.75, "lead": 1.15, "vocals": 1.15, "backing": 0.78}
-# the parts that collect the boxy 250-400 Hz build-up of a dense arrangement
-MUDDY = {"guitar", "piano", "other", "backing", "lead", "vocals", "toms"}
+# the parts that collect the boxy 250-400 Hz build-up of a dense arrangement (leave lead vocals open)
+MUDDY = {"guitar", "piano", "other", "backing", "toms"}
 
 
 def places_for(names):
@@ -297,13 +319,13 @@ def place(data, left_pan, right_pan):
     return out
 
 
-def mix_and_master(stems, tuned_stems, out_master_path):
+def mix_and_master(stems, tuned_stems, out_master_path, reference_path=None):
     """Mixes all tuned/processed stems and masters the output to target LUFS."""
     import soundfile as sf
     import numpy as np
 
     sys.path.insert(0, TOOLS_DIR)
-    from chost_master import demud
+    from chost_master import air, demud
 
     # Choose active audio tracks for mixdown
     names = []
@@ -315,6 +337,8 @@ def mix_and_master(stems, tuned_stems, out_master_path):
     names += [p for p in ["bass", "guitar", "piano", "other"] if p in tuned_stems]
     if "lead" in tuned_stems and "backing" in tuned_stems:
         names += ["lead", "backing"]
+    elif "lead" in tuned_stems:
+        names.append("lead")
     elif "vocals" in tuned_stems:
         names.append("vocals")
     if not names:
@@ -334,7 +358,15 @@ def mix_and_master(stems, tuned_stems, out_master_path):
     mix = None
     for name, path, vol, (pl, pr) in tracks_to_mix:
         data, sr = load_stereo(path, sr)
-        if name in MUDDY:
+        if name == "backing" and float(np.max(np.abs(data))) < 1e-3:
+            log("  backing: 纯静音轨，已跳过混音叠加")
+            continue
+        if name in ("lead", "vocals"):
+            # Light mud control only if severe, plus gentle natural air recovery above 10 kHz
+            data, avg_cut, most_cut = demud(data.astype(np.float64), sr, 0.8, margin_db=0.8)
+            data = air(data, sr, gain_db=1.2, corner=10000.0).astype(np.float32)
+            log(f"  {name}: 轻度润色减闷平均 -{avg_cut:.1f} dB，高频空气感 +1.2 dB")
+        elif name in MUDDY:
             data, avg_cut, most_cut = demud(data.astype(np.float64), sr, 2.5)
             log(f"  {name}: 250-400 Hz 动态减浑浊 平均 -{avg_cut:.1f} dB，最多 -{most_cut:.1f} dB")
         processed = place(data, pl, pr) * vol
@@ -355,7 +387,7 @@ def mix_and_master(stems, tuned_stems, out_master_path):
     temp_mix = out_master_path + ".temp_mix.wav"
     sf.write(temp_mix, mix, sr, subtype="PCM_24")
 
-    # Run AI mastering: the tone it needs, the mud out (where it still builds up), air, Mid/Side width
+    # Run AI mastering: match original reference openness when available instead of blind tilt
     progress(90, "正在进行总线顶级母带声学雕琢（-14 LUFS, True-Peak 限制）...")
     cmd = [
         PYTHON_EXE,
@@ -365,10 +397,12 @@ def mix_and_master(stems, tuned_stems, out_master_path):
         "--style", "natural",
         "--target", "-14",
         "--ceiling", "-1.0",
-        "--demud", "3.0",
-        "--air", "2.5",
-        "--width", "1.35",
+        "--demud", "1.8",
+        "--air", "1.6",
+        "--width", "1.22",
     ]
+    if reference_path and os.path.exists(reference_path):
+        cmd.extend(["--reference", reference_path])
     code, lines = run_command(cmd, "执行商业级母带处理...", span=(90, 99))
     try:
         os.remove(temp_mix)
@@ -426,7 +460,7 @@ def main():
 
     # 5. Mix & Master
     progress(85, "正在执行智能多轨响度平衡、空间声像排布与总线母带限制...")
-    mix_and_master(stems, tuned_stems, final_master_path)
+    mix_and_master(stems, tuned_stems, final_master_path, reference_path=input_file)
 
     progress(100, f"全套重制与顶级母带制作完成！已保存到桌面: {final_master_path}")
     log("=" * 60)
