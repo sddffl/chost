@@ -180,87 +180,120 @@ def share(lo, hi, index, count):
     return (lo + width * index, lo + width * (index + 1))
 
 
-def _vocal_side_mid_db(data):
-    """Side-to-Mid RMS ratio (dB) on active vocal frames; negative values close to -99 mean dry/mono."""
+def _is_true_stereo(data):
+    """True when the stereo track carries genuine channel differences rather than identical dual-mono."""
     import numpy as np
 
     if data.ndim < 2 or data.shape[1] < 2 or len(data) == 0:
-        return -99.0
+        return False
     mid = 0.5 * (data[:, 0] + data[:, 1])
     side = 0.5 * (data[:, 0] - data[:, 1])
-    active = np.abs(mid) > 0.01
-    if not np.any(active):
-        return -99.0
-    m_rms = float(np.sqrt(np.mean(mid[active] ** 2)))
-    s_rms = float(np.sqrt(np.mean(side[active] ** 2)))
-    return 20.0 * float(np.log10(max(s_rms, 1e-9) / max(m_rms, 1e-9)))
+    return float(np.sqrt(np.mean(side ** 2))) > 0.02 * max(float(np.sqrt(np.mean(mid ** 2))), 1e-9)
 
 
-def studio_vocal_plate(data, sr, wet=0.11, predelay_ms=24.0):
-    """Pure LTI stereo Schroeder plate reverb for dry separated vocals (no mud, no sibilance build-up)."""
+def smooth_deess(data, sr, max_cut_db=3.0):
+    """Smooth zero-phase dynamic vocal de-esser (3 ms attack / 56 ms release) that tames sibilant spikes."""
     import numpy as np
-    from scipy.signal import butter, lfilter, sosfiltfilt
+    from scipy.signal import butter, sosfiltfilt
+
+    x = np.asarray(data, dtype=np.float64)
+    if x.ndim == 1:
+        x = x[:, None]
+    hi = min(13000.0, sr * 0.44)
+    if len(x) < 64 or hi <= 6000.0 or max_cut_db <= 0.0:
+        return x.astype(np.float32), 0.0, 0.0
+
+    sib = sosfiltfilt(butter(2, [5400.0, hi], btype="bandpass", fs=sr, output="sos"), x, axis=0)
+    core = sosfiltfilt(butter(2, [350.0, 4200.0], btype="bandpass", fs=sr, output="sos"), x, axis=0)
+    step = max(1, int(round(0.002 * sr)))
+    nb = len(x) // step
+    if nb < 8:
+        return x.astype(np.float32), 0.0, 0.0
+
+    ps = (sib[: nb * step] ** 2).reshape(nb, step, -1).mean(axis=(1, 2))
+    pr = (core[: nb * step] ** 2).reshape(nb, step, -1).mean(axis=(1, 2))
+    pr_sm = np.convolve(np.pad(pr, (10, 10), mode="edge"), np.ones(21) / 21.0, mode="valid")
+    active = ps > 1e-7
+    raw_cut = np.where(active, np.clip(10.0 * np.log10((ps + 1e-12) / (pr_sm * 0.22 + 3e-7)), 0.0, max_cut_db), 0.0)
+
+    atk, rel = np.exp(-1.0 / 1.5), np.exp(-1.0 / 28.0)
+    env = np.empty_like(raw_cut)
+    lvl = 0.0
+    for idx_b, c in enumerate(raw_cut):
+        k = atk if c > lvl else rel
+        lvl = k * lvl + (1.0 - k) * c
+        env[idx_b] = lvl
+
+    centres = (np.arange(nb) + 0.5) * step
+    gain = 10.0 ** (-np.interp(np.arange(len(x)), centres, env) / 20.0)
+    out = x + (gain - 1.0)[:, None] * sib
+    avg_c = float(np.mean(env[active])) if np.any(active) else 0.0
+    return out.astype(np.float32), avg_c, float(np.max(env))
+
+
+def polish_vocal_texture(data, sr):
+    """Studio vocal finishing: light mud cleanup, silky de-essing, 1.8-4.2 kHz clarity, and gentle optical leveling."""
+    import numpy as np
+    from scipy.signal import butter, sosfiltfilt
+
+    sys.path.insert(0, TOOLS_DIR)
+    from chost_master import demud
 
     x = np.asarray(data, dtype=np.float64)
     if x.ndim == 1:
         x = np.repeat(x[:, None], 2, axis=1)
     elif x.shape[1] == 1:
         x = np.repeat(x, 2, axis=1)
-    elif x.shape[1] > 2:
-        x = x[:, :2]
-    n = len(x)
-    if n < 32 or wet <= 0.0 or sr < 1000:
-        return x.astype(np.float32)
 
-    mid = 0.5 * (x[:, 0] + x[:, 1])
-    pre = max(0, int(round(sr * predelay_ms / 1000.0)))
-    if pre >= n:
-        return x.astype(np.float32)
-    send = np.concatenate([np.zeros(pre, dtype=np.float64), mid[:-pre]]) if pre > 0 else mid.copy()
+    x, avg_mud, _ = demud(x, sr, 1.0, margin_db=0.45)
+    x_de, avg_ds, max_ds = smooth_deess(x, sr, max_cut_db=3.2)
+    x = x_de.astype(np.float64)
 
-    hi_hz = min(8500.0, sr * 0.42)
-    if hi_hz > 260.0 and n > 24:
-        send = sosfiltfilt(butter(2, [220.0, hi_hz], btype="bandpass", fs=sr, output="sos"), send)
+    hi_pres = min(4200.0, sr * 0.42)
+    if hi_pres > 2000.0 and len(x) > 32:
+        pres = sosfiltfilt(butter(2, [1800.0, hi_pres], btype="bandpass", fs=sr, output="sos"), x, axis=0)
+        x = x + (10.0 ** (1.1 / 20.0) - 1.0) * pres
 
-    rt60 = 1.45
-    damp = 0.30
-    ap_g = 0.68
-    comb_specs = (
-        [29.7, 37.1, 41.1, 43.7],
-        [31.3, 38.3, 42.5, 45.3],
-    )
-    allpass_specs = (
-        [5.0, 1.7],
-        [5.3, 1.9],
-    )
+    # Slow optical-style RMS leveling (40 ms attack / 180 ms release) for intimate, upfront vocal phrasing
+    step = max(1, int(round(0.002 * sr)))
+    nb = len(x) // step
+    avg_gr = 0.0
+    if nb >= 20:
+        power = (x[: nb * step] ** 2).mean(axis=1).reshape(nb, step).mean(axis=1)
+        atk, rel = np.exp(-1.0 / 20.0), np.exp(-1.0 / 90.0)
+        env = np.empty(nb, dtype=np.float64)
+        lvl = float(power[0])
+        for idx_b, p in enumerate(power):
+            k = atk if p > lvl else rel
+            lvl = k * lvl + (1.0 - k) * float(p)
+            env[idx_b] = lvl
+        env_db = 10.0 * np.log10(env + 1e-12)
+        active_db = env_db[env_db > env_db.max() - 35.0]
+        if len(active_db) > 0:
+            threshold = float(np.percentile(active_db, 95)) - 12.0
+            ratio, knee, most_gr = 1.6, 6.0, 1.8
+            over = env_db - threshold
+            red = np.where(
+                over <= -knee / 2.0,
+                0.0,
+                np.where(
+                    over >= knee / 2.0,
+                    over * (1.0 - 1.0 / ratio),
+                    (1.0 - 1.0 / ratio) * (over + knee / 2.0) ** 2 / (2.0 * knee),
+                ),
+            )
+            red = np.clip(red, 0.0, most_gr)
+            centres = (np.arange(nb) + 0.5) * step
+            red_sample = np.interp(np.arange(len(x)), centres, red)
+            gain_sample = 10.0 ** ((0.5 - red_sample) / 20.0)
+            x = x * gain_sample[:, None]
+            avg_gr = float(np.mean(red[env_db > env_db.max() - 35.0]))
 
-    channels = []
-    for ch_idx in range(2):
-        acc = np.zeros(n, dtype=np.float64)
-        for ms in comb_specs[ch_idx]:
-            d = max(2, int(round(sr * ms / 1000.0)))
-            g = 10.0 ** (-3.0 * (d / float(sr)) / rt60)
-            b = np.zeros(d + 1, dtype=np.float64)
-            b[d] = 1.0
-            a = np.zeros(d + 1, dtype=np.float64)
-            a[0] = 1.0
-            a[1] = -damp
-            a[d] = -g * (1.0 - damp)
-            acc += lfilter(b, a, send)
-        y = 0.25 * acc
-        for ms in allpass_specs[ch_idx]:
-            d_ap = max(2, int(round(sr * ms / 1000.0)))
-            b_ap = np.zeros(d_ap + 1, dtype=np.float64)
-            b_ap[0] = -ap_g
-            b_ap[d_ap] = 1.0
-            a_ap = np.zeros(d_ap + 1, dtype=np.float64)
-            a_ap[0] = 1.0
-            a_ap[d_ap] = -ap_g
-            y = lfilter(b_ap, a_ap, y)
-        channels.append(y)
-
-    wet_stereo = np.column_stack(channels)
-    return (x + wet * wet_stereo).astype(np.float32)
+    pk = float(np.max(np.abs(x)))
+    if pk > 0.98:
+        x = x * (0.98 / pk)
+    log(f"  人声质感精修: 去闷 -{avg_mud:.1f} dB, 顺滑齿音 平均-{avg_ds:.1f}/最大-{max_ds:.1f} dB, 1.8-4.2k清晰度 +1.1 dB, 光学电平稳态 -{avg_gr:.1f} dB")
+    return x.astype(np.float32)
 
 
 def tune_vocals(stems, key, out_dir):
@@ -290,8 +323,8 @@ def tune_vocals(stems, key, out_dir):
             pass
 
         out_file = os.path.join(out_dir, f"tuned_{role}.wav")
-        strength = "0.58"
-        speed = "48"  # 48 ms S-curve glide between notes for smooth, natural vocal phrasing
+        strength = "0.55"
+        speed = "55"  # 55 ms S-curve glide + 10-cent deadband so in-tune studio singing stays untouched
         cmd = [
             PYTHON_EXE,
             os.path.join(TOOLS_DIR, "chost_tune.py"),
@@ -301,22 +334,21 @@ def tune_vocals(stems, key, out_dir):
             "--scale", "smart",
             "--strength", strength,
             "--speed", speed,
-            "--drift", "0.15"
+            "--drift", "0.0"
         ]
         code, lines = run_command(cmd, f"正在对 {role}（主唱）进行高保真自然修音（调性：{key}）...", span=share(50, 65, n, len(roles)))
         if code == 0 and os.path.exists(out_file) and os.path.getsize(out_file) > 1000:
-            if role == "lead":
-                try:
-                    tuned_data, sr_t = sf.read(out_file, dtype="float32", always_2d=True)
-                    if len(tuned_data) > sr_t * 4 and _vocal_side_mid_db(tuned_data) < -17.0:
-                        plated = studio_vocal_plate(tuned_data, sr_t, wet=0.10, predelay_ms=24.0)
-                        pk = float(np.max(np.abs(plated)))
-                        if pk > 0.98:
-                            plated = plated * (0.98 / pk)
-                        sf.write(out_file, plated, sr_t, subtype="PCM_24")
-                        log("  lead: 已轻度补回立体声板式空间混响（wet=0.10），避免干声直出")
-                except Exception:
-                    pass
+            try:
+                tuned_data, sr_t = sf.read(out_file, dtype="float32", always_2d=True)
+                if len(tuned_data) > sr_t * 4:
+                    deessed, avg_ds, max_ds = smooth_deess(tuned_data, sr_t, max_cut_db=2.4)
+                    pk = float(np.max(np.abs(deessed)))
+                    if pk > 0.98:
+                        deessed = deessed * (0.98 / pk)
+                    sf.write(out_file, deessed, sr_t, subtype="PCM_24")
+                    log(f"  {role}: 已顺滑齿音毛刺 (平均 -{avg_ds:.1f} dB / 峰值 -{max_ds:.1f} dB)，保留原始干声空间")
+            except Exception:
+                pass
             tuned_stems[role] = out_file
             print(f"TUNED {role}\t{out_file}", flush=True)
     return tuned_stems
@@ -448,41 +480,85 @@ def mix_and_master(stems, tuned_stems, out_master_path, reference_path=None):
         vol_db = 20.0 * np.log10(max(vol, 1e-4))
         print(f"BALANCE {name}\t{vol_db:.1f}\t{(pl + pr) / 2.0:.2f}", flush=True)
 
-    # Check whether an active backing track exists so we know how dry the lead vocal is
-    backing_active = False
-    if "backing" in names and os.path.exists(tuned_stems["backing"]):
-        try:
-            b_chk, _ = sf.read(tuned_stems["backing"], dtype="float32", always_2d=True)
-            backing_active = float(np.max(np.abs(b_chk))) >= 1e-3
-        except Exception:
-            pass
+    # Phase-coherent summing helpers for full-song stems (while keeping short test clips backward-compatible)
+    has_drum_parts = any(p in tuned_stems for p in drum_parts) and ("drums" in stems) and os.path.exists(stems["drums"])
+    skip_remaining_drums = False
+    skip_backing = False
+    coherent_vols = {"bass": 0.96, "guitar": 0.92, "piano": 0.92, "other": 0.90}
 
     # Load audio files and sum, all at the first stem's rate
     sr = None
     mix = None
     for name, path, vol, (pl, pr) in tracks_to_mix:
+        if name in drum_parts and skip_remaining_drums:
+            continue
+        if name == "backing" and skip_backing:
+            continue
+
+        if name in drum_parts and has_drum_parts and not skip_remaining_drums:
+            try:
+                drums_full, sr_cand = load_stereo(stems["drums"], sr)
+                if len(drums_full) > sr_cand * 4 and _is_true_stereo(drums_full):
+                    sr = sr_cand
+                    processed = drums_full * 0.98
+                    skip_remaining_drums = True
+                    log("  drums: 采用原始立体声鼓组总轨（避免 6 路分鼓再声像撕裂瞬态与串音相位）")
+                    if mix is None:
+                        mix = np.zeros((len(processed), 2), dtype=np.float64)
+                    if len(processed) > len(mix):
+                        mix = np.concatenate([mix, np.zeros((len(processed) - len(mix), 2))])
+                    mix[: len(processed)] += processed
+                    continue
+            except Exception:
+                pass
+
         data, sr = load_stereo(path, sr)
         if name == "backing" and float(np.max(np.abs(data))) < 1e-3:
             log("  backing: 纯静音轨，已跳过混音叠加")
             continue
+
+        if name == "lead" and "backing" in names and os.path.exists(tuned_stems["backing"]):
+            try:
+                b_data, sr = load_stereo(tuned_stems["backing"], sr)
+                if len(data) > sr * 4 and float(np.max(np.abs(b_data))) >= 1e-3:
+                    l_bus = max(len(data), len(b_data))
+                    vocal_bus = np.zeros((l_bus, 2), dtype=np.float32)
+                    vocal_bus[: len(data)] += data
+                    vocal_bus[: len(b_data)] += b_data
+                    vocal_bus = polish_vocal_texture(vocal_bus, sr)
+                    processed = vocal_bus * 1.06
+                    skip_backing = True
+                    log("  lead+backing: 1:1 相位重建原生立体声人声总轨并精修质感")
+                    if mix is None:
+                        mix = np.zeros((len(processed), 2), dtype=np.float64)
+                    if len(processed) > len(mix):
+                        mix = np.concatenate([mix, np.zeros((len(processed) - len(mix), 2))])
+                    mix[: len(processed)] += processed
+                    continue
+            except Exception:
+                pass
+
         if name in ("lead", "vocals"):
-            # Light mud control only if severe, gentle air recovery, and studio plate if too dry
-            data, avg_cut, most_cut = demud(data.astype(np.float64), sr, 0.8, margin_db=0.8)
-            data = air(data, sr, gain_db=1.2, corner=10000.0).astype(np.float32)
-            log(f"  {name}: 轻度润色减闷平均 -{avg_cut:.1f} dB，高频空气感 +1.2 dB")
             if len(data) > sr * 4:
-                sm_db = _vocal_side_mid_db(data)
-                if not backing_active and sm_db < -15.5:
-                    data = studio_vocal_plate(data, sr, wet=0.14, predelay_ms=24.0)
-                    log(f"  {name}: 补回棚内板式混响空间感 (Side/Mid {sm_db:.1f} dB -> wet=0.14)")
-                elif sm_db < -17.5:
-                    data = studio_vocal_plate(data, sr, wet=0.08, predelay_ms=24.0)
-                    log(f"  {name}: 补回轻度板式混响润色 (Side/Mid {sm_db:.1f} dB -> wet=0.08)")
-        elif name in MUDDY:
-            data, avg_cut, most_cut = demud(data.astype(np.float64), sr, 2.5)
-            log(f"  {name}: 250-400 Hz 动态减浑浊 平均 -{avg_cut:.1f} dB，最多 -{most_cut:.1f} dB")
-        processed = place(data, pl, pr) * vol
-        log(f"  {name}: 声像 L/R {pl:+.2f} / {pr:+.2f}")
+                data = polish_vocal_texture(data, sr)
+                processed = (data if _is_true_stereo(data) else place(data, pl, pr)) * 1.06
+            else:
+                data, avg_cut, most_cut = demud(data.astype(np.float64), sr, 0.8, margin_db=0.8)
+                data = air(data, sr, gain_db=1.2, corner=10000.0).astype(np.float32)
+                log(f"  {name}: 轻度润色减闷平均 -{avg_cut:.1f} dB，高频空气感 +1.2 dB")
+                processed = place(data, pl, pr) * vol
+        elif len(data) > sr * 4 and _is_true_stereo(data) and name in coherent_vols:
+            if name in MUDDY:
+                data, avg_cut, most_cut = demud(data.astype(np.float64), sr, 1.6, margin_db=0.35)
+                log(f"  {name}: 轻度 250-400 Hz 减浑浊 平均 -{avg_cut:.1f} dB，保留原生立体声相位")
+            processed = data * coherent_vols[name]
+        else:
+            if name in MUDDY:
+                data, avg_cut, most_cut = demud(data.astype(np.float64), sr, 2.5)
+                log(f"  {name}: 250-400 Hz 动态减浑浊 平均 -{avg_cut:.1f} dB，最多 -{most_cut:.1f} dB")
+            processed = place(data, pl, pr) * vol
+            log(f"  {name}: 声像 L/R {pl:+.2f} / {pr:+.2f}")
+
         if mix is None:
             mix = np.zeros((len(processed), 2), dtype=np.float64)
         if len(processed) > len(mix):
@@ -499,7 +575,7 @@ def mix_and_master(stems, tuned_stems, out_master_path, reference_path=None):
     temp_mix = out_master_path + ".temp_mix.wav"
     sf.write(temp_mix, mix, sr, subtype="PCM_24")
 
-    # Run AI mastering: match original reference openness when available instead of blind tilt
+    # Run AI mastering: keep natural stereo width and avoid stacking bright high-frequency sizzle
     progress(90, "正在进行总线顶级母带声学雕琢（-14 LUFS, True-Peak 限制）...")
     cmd = [
         PYTHON_EXE,
@@ -509,9 +585,9 @@ def mix_and_master(stems, tuned_stems, out_master_path, reference_path=None):
         "--style", "natural",
         "--target", "-14",
         "--ceiling", "-1.0",
-        "--demud", "1.8",
-        "--air", "1.6",
-        "--width", "1.22",
+        "--demud", "1.1",
+        "--air", "0.2",
+        "--width", "1.04",
     ]
     if reference_path and os.path.exists(reference_path):
         cmd.extend(["--reference", reference_path])

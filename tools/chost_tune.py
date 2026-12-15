@@ -344,8 +344,20 @@ def plan_correction(pitch, scale, off_key_cost, strength, drift, speed_ms, hard)
         for s, e in find_notes(pitch):
             sung = note_centre(pitch[s:e])
             target = nearest_note(sung, scale, off_key_cost)
-            move = (target - sung) * strength
-            drifts[s:e] = note_drift(pitch[s:e], sung, drift)
+            err = target - sung
+            if strength < 0.95:
+                abs_c = abs(err) * 100.0
+                if abs_c <= 10.0:
+                    eff = 0.0
+                elif abs_c < 22.0:
+                    u = (abs_c - 10.0) / 12.0
+                    eff = strength * (u * u * (3.0 - 2.0 * u))
+                else:
+                    eff = strength
+                move = err * eff
+            else:
+                move = err * strength
+            drifts[s:e] = note_drift(pitch[s:e], sung, drift) if drift > 1e-4 else 0.0
             moves.append((s, e, sung, move))
             notes.append((s, e, sung, sung + move))
         hop_s = HOP / ANALYSIS_SR
@@ -569,21 +581,17 @@ def psola(audio, sr, marks, voiced_at, ratio_at):
     left = np.maximum(left, 1)
     right = np.maximum(right, 1)
 
-    kw = max(3, int(round(0.012 * sr)) | 1)
-    kern = np.hanning(kw + 2)[1:-1]
-    kern /= kern.sum()
-
     from scipy.signal import butter, sosfiltfilt
 
-    use_split = sr >= 16000 and n > 32
+    use_split = sr >= 22050 and n > 32
     if use_split:
-        lp_sos = butter(4, min(5000.0, sr * 0.42), btype="low", fs=sr, output="sos")
+        lp_sos = butter(4, min(7500.0, sr * 0.43), btype="low", fs=sr, output="sos")
         low_2d = sosfiltfilt(lp_sos, audio_2d, axis=0)
         high_2d = audio_2d - low_2d
 
     runs = np.flatnonzero(np.diff(np.concatenate([[0], voiced_at.astype(np.int8), [0]])))
     for vs, ve in zip(runs[::2], runs[1::2]):
-        if ve - vs < 16 or np.max(np.abs(ratio_at[vs:ve] - 1.0)) < 1e-4:
+        if ve - vs < 16 or np.max(np.abs(ratio_at[vs:ve] - 1.0)) < 5e-4:
             continue
 
         max_st = 12.0 * float(np.max(np.abs(np.log2(np.clip(ratio_at[vs:ve], 0.5, 2.0)))))
@@ -595,9 +603,28 @@ def psola(audio, sr, marks, voiced_at, ratio_at):
         if m_hi - m_lo < 2:
             continue
 
-        pad_samp = int(sr * 0.04)
-        buf_lo = max(0, int(marks[m_lo]) - pad_samp)
-        buf_hi = min(n, int(marks[m_hi - 1]) + pad_samp)
+        c_list, a_list = [], []
+        s = float(marks[m_lo])
+        s_end = float(marks[m_hi - 1]) + float(right[m_hi - 1])
+        i = m_lo
+        while s <= s_end:
+            while i + 1 < m_hi and abs(marks[i + 1] - s) <= abs(marks[i] - s):
+                i += 1
+            a = int(marks[i])
+            r_idx = min(max(int(round(s)), vs), ve - 1)
+            r = max(0.5, min(2.0, float(ratio_at[r_idx])))
+            T_loc = 0.5 * (float(left[i]) + float(right[i]))
+            c = int(round(s))
+            if not c_list or c > c_list[-1]:
+                c_list.append(c)
+                a_list.append(a)
+            s += max(2.0, T_loc / r)
+        if len(c_list) < 2:
+            continue
+
+        pad_samp = int(sr * 0.05)
+        buf_lo = max(0, min(vs, c_list[0]) - pad_samp)
+        buf_hi = min(n, max(ve, c_list[-1]) + pad_samp)
         L = buf_hi - buf_lo
         if L <= 0:
             continue
@@ -605,32 +632,20 @@ def psola(audio, sr, marks, voiced_at, ratio_at):
         v_acc = np.zeros((L, n_ch), dtype=np.float64)
         w_acc = np.zeros(L, dtype=np.float64)
 
-        s = float(marks[m_lo])
-        s_end = float(marks[m_hi - 1])
-        i = m_lo
-        while s <= s_end:
-            while i + 1 < m_hi and abs(marks[i + 1] - s) <= abs(marks[i] - s):
-                i += 1
-            a = int(marks[i])
-            r_idx = min(max(int(round(s)), vs), ve - 1)
-            r = float(ratio_at[r_idx])
-            r = max(0.5, min(2.0, r))
-
-            T_loc = 0.5 * (float(left[i]) + float(right[i]))
-            half_w = max(4, int(round(T_loc * max(1.0, 1.0 / r))))
-            c = int(round(s))
-
-            # Overlap inside src_2d around `a` and inside local [buf_lo, buf_hi) around `c`
-            k_min = max(-half_w + 1, -a, buf_lo - c)
-            k_max = min(half_w, n - a, buf_hi - c)
+        for m_idx, (c, a) in enumerate(zip(c_list, a_list)):
+            w_left = max(2, (c - c_list[m_idx - 1]) if m_idx > 0 else (c_list[1] - c_list[0]))
+            w_right = max(2, (c_list[m_idx + 1] - c) if m_idx + 1 < len(c_list) else (c_list[-1] - c_list[-2]))
+            k_min = max(-w_left + 1, -a, buf_lo - c)
+            k_max = min(w_right, n - a, buf_hi - c)
             if k_max > k_min:
                 k = np.arange(k_min, k_max, dtype=np.float64)
-                w = 0.5 + 0.5 * np.cos(np.pi * k / float(half_w))
+                w = np.where(
+                    k < 0,
+                    0.5 + 0.5 * np.cos(np.pi * k / float(w_left)),
+                    0.5 + 0.5 * np.cos(np.pi * k / float(w_right)),
+                )
                 v_acc[(c + k_min - buf_lo) : (c + k_max - buf_lo)] += src_2d[(a + k_min) : (a + k_max)] * w[:, None]
                 w_acc[(c + k_min - buf_lo) : (c + k_max - buf_lo)] += w
-
-            step_s = max(1.0, T_loc / r)
-            s += step_s
 
         s0 = vs - buf_lo
         s1 = ve - buf_lo
@@ -638,20 +653,18 @@ def psola(audio, sr, marks, voiced_at, ratio_at):
             continue
         v_slice = v_acc[s0:s1]
         w_slice = w_acc[s0:s1]
-        w_pad = np.pad(w_slice, (kw, kw), mode="edge")
-        w_smooth = np.convolve(w_pad, kern, mode="same")[kw:-kw]
 
-        covered = w_slice > 1e-3
+        covered = w_slice > 0.5
         if split_run:
             shifted_low = low_2d[vs:ve].astype(np.float64, copy=True)
-            shifted_low[covered] = v_slice[covered] / np.maximum(w_smooth[covered], 1e-3)[:, None]
+            shifted_low[covered] = v_slice[covered] / w_slice[covered, None]
             shifted = shifted_low + high_2d[vs:ve]
         else:
             shifted = audio_2d[vs:ve].astype(np.float64, copy=True)
-            shifted[covered] = v_slice[covered] / np.maximum(w_smooth[covered], 1e-3)[:, None]
+            shifted[covered] = v_slice[covered] / w_slice[covered, None]
 
         # Seamless inner-edge raised-cosine crossfade strictly inside [vs, ve)
-        fade_len = min(int(0.008 * sr), (ve - vs) // 4)
+        fade_len = min(int(0.010 * sr), (ve - vs) // 4)
         if fade_len >= 2:
             env = np.ones(ve - vs, dtype=np.float64)
             ramp = 0.5 - 0.5 * np.cos(np.pi * (np.arange(fade_len) + 0.5) / float(fade_len))
