@@ -129,9 +129,9 @@ def analyze_audio(input_file):
             except Exception:
                 pass
         elif l.startswith("KEY "):
-            parts = l.split(maxsplit=2)
-            if len(parts) >= 2:
-                key = parts[1]
+            raw_key = l[4:].split("\t", 1)[0].strip()
+            if raw_key:
+                key = raw_key
     print(f"ANALYZE {bpm:.1f}\t{key}", flush=True)
     return bpm, key
 
@@ -246,7 +246,7 @@ def polish_vocal_texture(data, sr):
         x = np.repeat(x, 2, axis=1)
 
     x, avg_mud, _ = demud(x, sr, 1.0, margin_db=0.45)
-    x_de, avg_ds, max_ds = smooth_deess(x, sr, max_cut_db=3.2)
+    x_de, avg_ds, max_ds = smooth_deess(x, sr, max_cut_db=2.2)
     x = x_de.astype(np.float64)
 
     hi_pres = min(4200.0, sr * 0.42)
@@ -296,6 +296,41 @@ def polish_vocal_texture(data, sr):
     return x.astype(np.float32)
 
 
+def _combine_vocal_bus(lead_data, back_data, sr):
+    """Combine lead and backing 1:1 while neutralizing destructive anti-phase residual bleed."""
+    import numpy as np
+
+    l_bus = max(len(lead_data), len(back_data))
+    T = np.zeros((l_bus, 2), dtype=np.float64)
+    B = np.zeros((l_bus, 2), dtype=np.float64)
+    T[: len(lead_data)] = lead_data
+    B[: len(back_data)] = back_data
+    step = max(1, int(round(0.010 * sr)))
+    win = max(step * 2, int(round(0.025 * sr)))
+    if l_bus < win + step * 4:
+        return (T + B).astype(np.float32)
+
+    nb = (l_bus - win) // step + 1
+    neg_c = np.zeros(nb, dtype=np.float64)
+    for k in range(nb):
+        s = k * step
+        Tw, Bw = T[s : s + win], B[s : s + win]
+        eT = float(np.sum(Tw * Tw))
+        if eT > 1e-8:
+            dot = float(np.sum(Tw * Bw))
+            if dot < 0.0:
+                neg_c[k] = float(np.clip(-dot / eT, 0.0, 0.95))
+    if not np.any(neg_c > 1e-4):
+        return (T + B).astype(np.float32)
+
+    kern = np.hanning(7)[1:-1]
+    kern /= np.sum(kern)
+    neg_sm = np.convolve(np.pad(neg_c, (2, 2), mode="edge"), kern, mode="valid")
+    centres = np.arange(nb, dtype=np.float64) * step + win * 0.5
+    neg_c_s = np.interp(np.arange(l_bus, dtype=np.float64), centres, neg_sm)[:, None]
+    return (T + B + neg_c_s * T).astype(np.float32)
+
+
 def tune_vocals(stems, key, out_dir):
     import numpy as np
     import soundfile as sf
@@ -341,7 +376,7 @@ def tune_vocals(stems, key, out_dir):
             try:
                 tuned_data, sr_t = sf.read(out_file, dtype="float32", always_2d=True)
                 if len(tuned_data) > sr_t * 4:
-                    deessed, avg_ds, max_ds = smooth_deess(tuned_data, sr_t, max_cut_db=2.4)
+                    deessed, avg_ds, max_ds = smooth_deess(tuned_data, sr_t, max_cut_db=1.5)
                     pk = float(np.max(np.abs(deessed)))
                     if pk > 0.98:
                         deessed = deessed * (0.98 / pk)
@@ -521,10 +556,7 @@ def mix_and_master(stems, tuned_stems, out_master_path, reference_path=None):
             try:
                 b_data, sr = load_stereo(tuned_stems["backing"], sr)
                 if len(data) > sr * 4 and float(np.max(np.abs(b_data))) >= 1e-3:
-                    l_bus = max(len(data), len(b_data))
-                    vocal_bus = np.zeros((l_bus, 2), dtype=np.float32)
-                    vocal_bus[: len(data)] += data
-                    vocal_bus[: len(b_data)] += b_data
+                    vocal_bus = _combine_vocal_bus(data, b_data, sr)
                     vocal_bus = polish_vocal_texture(vocal_bus, sr)
                     processed = vocal_bus * 1.06
                     skip_backing = True

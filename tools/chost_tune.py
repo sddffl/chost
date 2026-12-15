@@ -201,7 +201,8 @@ def noise_frames(mono, sr, frames, hop_s):
     sibilant = hf > 0.45
     breath = (flat > 0.25) & (level < loud - 24.0)
     noisy = flat > 0.5
-    return sibilant | breath | noisy
+    bleed = level < loud - 38.0
+    return sibilant | breath | noisy | bleed
 
 
 def bridge_dropouts(pitch, noise, longest=6):
@@ -341,23 +342,42 @@ def plan_correction(pitch, scale, off_key_cost, strength, drift, speed_ms, hard)
         # each note moved as a whole, an S-curve from one to the next (correction_at), the slow drift
         # inside a note partly straightened; frame by frame here for the curve chost shows
         moves, drifts = [], np.zeros(n)
-        for s, e in find_notes(pitch):
+        raw_notes = find_notes(pitch)
+        med_pitch = None
+        if strength < 0.95 and len(raw_notes) >= 5:
+            centres = np.array([note_centre(pitch[s:e]) for s, e in raw_notes], dtype=np.float64)
+            weights = np.array([max(1, e - s) for s, e in raw_notes], dtype=np.float64)
+            order = np.argsort(centres)
+            med_idx = min(len(order) - 1, int(np.searchsorted(np.cumsum(weights[order]), 0.5 * np.sum(weights))))
+            med_pitch = float(centres[order[med_idx]])
+
+        for s, e in raw_notes:
             sung = note_centre(pitch[s:e])
             target = nearest_note(sung, scale, off_key_cost)
             err = target - sung
             if strength < 0.95:
-                abs_c = abs(err) * 100.0
-                if abs_c <= 10.0:
-                    eff = 0.0
-                elif abs_c < 22.0:
-                    u = (abs_c - 10.0) / 12.0
-                    eff = strength * (u * u * (3.0 - 2.0 * u))
+                is_micro = (e - s) < 8
+                is_sibilant_spike = med_pitch is not None and (e - s) < 25 and sung > med_pitch + 15.0
+                if is_micro or is_sibilant_spike:
+                    move = 0.0
+                    drifts[s:e] = 0.0
                 else:
-                    eff = strength
-                move = err * eff
+                    abs_c = abs(err) * 100.0
+                    if abs_c <= 10.0:
+                        eff = 0.0
+                    elif abs_c < 22.0:
+                        u = (abs_c - 10.0) / 12.0
+                        eff = strength * (u * u * (3.0 - 2.0 * u))
+                    else:
+                        eff = strength
+                    move = err * eff
+                    if abs(move) < 1e-4 and (e - s) < 20:
+                        drifts[s:e] = 0.0
+                    else:
+                        drifts[s:e] = note_drift(pitch[s:e], sung, drift) if drift > 1e-4 else 0.0
             else:
                 move = err * strength
-            drifts[s:e] = note_drift(pitch[s:e], sung, drift) if drift > 1e-4 else 0.0
+                drifts[s:e] = note_drift(pitch[s:e], sung, drift) if drift > 1e-4 else 0.0
             moves.append((s, e, sung, move))
             notes.append((s, e, sung, sung + move))
         hop_s = HOP / ANALYSIS_SR
@@ -589,7 +609,16 @@ def psola(audio, sr, marks, voiced_at, ratio_at):
         low_2d = sosfiltfilt(lp_sos, audio_2d, axis=0)
         high_2d = audio_2d - low_2d
 
-    runs = np.flatnonzero(np.diff(np.concatenate([[0], voiced_at.astype(np.int8), [0]])))
+    active_at = voiced_at & (np.abs(ratio_at - 1.0) > 1.5e-4)
+    # Bridge brief (< 25 ms) zero-crossings inside a contiguous voiced phrase so legato S-curves stay one run
+    bridge_max = max(1, int(0.025 * sr))
+    act_edges = np.flatnonzero(np.diff(np.concatenate([[1], active_at.astype(np.int8), [1]])))
+    for gs, ge in zip(act_edges[::2], act_edges[1::2]):
+        if gs > 0 and ge < n and (ge - gs) <= bridge_max and np.all(voiced_at[gs:ge]):
+            active_at[gs:ge] = True
+
+    mark_voiced = voiced_at[np.clip(marks, 0, n - 1)]
+    runs = np.flatnonzero(np.diff(np.concatenate([[0], active_at.astype(np.int8), [0]])))
     for vs, ve in zip(runs[::2], runs[1::2]):
         if ve - vs < 16 or np.max(np.abs(ratio_at[vs:ve] - 1.0)) < 5e-4:
             continue
@@ -613,7 +642,14 @@ def psola(audio, sr, marks, voiced_at, ratio_at):
             a = int(marks[i])
             r_idx = min(max(int(round(s)), vs), ve - 1)
             r = max(0.5, min(2.0, float(ratio_at[r_idx])))
-            T_loc = 0.5 * (float(left[i]) + float(right[i]))
+            has_right = (i + 1 < len(marks)) and mark_voiced[i] and mark_voiced[i + 1]
+            has_left = (i > 0) and mark_voiced[i] and mark_voiced[i - 1]
+            if has_right and (s >= marks[i] or not has_left):
+                T_loc = float(right[i])
+            elif has_left:
+                T_loc = float(left[i])
+            else:
+                T_loc = float(min(left[i], right[i]))
             c = int(round(s))
             if not c_list or c > c_list[-1]:
                 c_list.append(c)
