@@ -112,6 +112,35 @@ static void scanLv2(std::vector<PluginEntry>& out)
     }
 }
 
+static void walkPluginDir(const fs::path& dir, int depth,
+                          const std::function<bool(const fs::directory_entry&, const std::string&)>& visit)
+{
+    if (depth > 8)
+        return;
+    std::error_code dirEc;
+    if (!fs::is_directory(dir, dirEc) || dirEc)
+        return;
+
+    std::error_code iterEc;
+    for (fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, iterEc);
+         !iterEc && it != fs::directory_iterator();
+         it.increment(iterEc))
+    {
+        const fs::directory_entry& entry = *it;
+        const fs::path& p = entry.path();
+        std::string ext = p.extension().string();
+        std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return std::tolower(c); });
+
+        const bool shouldDescend = visit(entry, ext);
+        if (shouldDescend)
+        {
+            std::error_code subEc, symEc;
+            if (!entry.is_symlink(symEc) && entry.is_directory(subEc) && !subEc)
+                walkPluginDir(p, depth + 1, visit);
+        }
+    }
+}
+
 // VST bundles/binaries are listed by file name only, opening each one to query it would mean
 // running carla-discovery in a subprocess per plugin, which is left for a later version.
 static void scanFiles(std::vector<PluginEntry>& out, PluginType type, const char* format,
@@ -119,36 +148,27 @@ static void scanFiles(std::vector<PluginEntry>& out, PluginType type, const char
 {
     for (const std::string& dirName : splitPath(defaultPluginPath(type)))
     {
-        std::error_code ec;
-        const fs::path dir = fs::u8path(dirName);
-        if (!fs::is_directory(dir, ec))
-            continue;
-
-        for (auto it = fs::recursive_directory_iterator(dir, fs::directory_options::skip_permission_denied, ec);
-             it != fs::recursive_directory_iterator(); it.increment(ec))
-        {
-            if (ec)
-                break;
-            const fs::path& p = it->path();
-            std::string ext = p.extension().string();
-            std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return std::tolower(c); });
-
+        walkPluginDir(fs::u8path(dirName), 0, [&](const fs::directory_entry& entry, const std::string& ext) -> bool {
+            std::error_code itemEc;
+            const bool isDir = entry.is_directory(itemEc) && !itemEc;
             // never look inside plugin bundles (a .vst3 or .lv2 is usually a directory), their helper
             // libraries are not plugins
-            const bool bundle = (ext == ".vst3" || ext == ".lv2") && it->is_directory(ec);
-            if (bundle)
-                it.disable_recursion_pending();
-            if (std::find(extensions.begin(), extensions.end(), ext) == extensions.end())
-                continue;
-
-            PluginEntry e;
-            e.spec = std::string(prefix) + p.u8string();
-            if (std::any_of(out.begin(), out.end(), [&](const PluginEntry& o) { return o.spec == e.spec; }))
-                continue; // a folder listed twice, or inside another one
-            e.format = format;
-            e.name = p.stem().u8string();
-            out.push_back(std::move(e));
-        }
+            const bool bundle = (ext == ".vst3" || ext == ".lv2") && isDir;
+            const bool isFile = !isDir && entry.is_regular_file(itemEc) && !itemEc;
+            if ((bundle || isFile) && std::find(extensions.begin(), extensions.end(), ext) != extensions.end())
+            {
+                const fs::path& p = entry.path();
+                PluginEntry e;
+                e.spec = std::string(prefix) + p.u8string();
+                if (std::none_of(out.begin(), out.end(), [&](const PluginEntry& o) { return o.spec == e.spec; }))
+                {
+                    e.format = format;
+                    e.name = p.stem().u8string();
+                    out.push_back(std::move(e));
+                }
+            }
+            return !bundle;
+        });
     }
 }
 
@@ -165,39 +185,31 @@ static void scanSoundBanks(std::vector<PluginEntry>& out)
 #endif
     for (const std::string& dirName : dirs)
     {
-        std::error_code ec;
-        const fs::path dir = fs::u8path(dirName);
-        if (!fs::is_directory(dir, ec))
-            continue;
-
-        for (auto it = fs::recursive_directory_iterator(dir, fs::directory_options::skip_permission_denied, ec);
-             it != fs::recursive_directory_iterator(); it.increment(ec))
-        {
-            if (ec)
-                break;
-            if (!it->is_regular_file(ec))
-                continue;
-            const fs::path& p = it->path();
-            std::string ext = p.extension().string();
-            std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return std::tolower(c); });
+        walkPluginDir(fs::u8path(dirName), 0, [&](const fs::directory_entry& entry, const std::string& ext) -> bool {
+            std::error_code itemEc;
+            if (!entry.is_regular_file(itemEc) || itemEc)
+                return true;
             if (ext != ".sfz" && ext != ".sf2")
-                continue;
+                return false;
 
+            const fs::path& p = entry.path();
             PluginEntry e;
             e.spec = (ext == ".sfz" ? "sfz:" : "sf2:") + p.u8string();
-            if (std::any_of(out.begin(), out.end(), [&](const PluginEntry& o) { return o.spec == e.spec; }))
-                continue;
-            e.format = ext == ".sfz" ? "SFZ" : "SF2";
-            e.name = p.stem().u8string();
-            const std::string parentName = p.parent_path().filename().u8string();
-            e.maker = parentName.empty() ? "SFZ Soundbank" : parentName;
-            e.audioIns = 0;
-            e.audioOuts = 2;
-            e.midiIns = 1;
-            e.isSynth = true;
-            e.category = "synth";
-            out.push_back(std::move(e));
-        }
+            if (std::none_of(out.begin(), out.end(), [&](const PluginEntry& o) { return o.spec == e.spec; }))
+            {
+                e.format = ext == ".sfz" ? "SFZ" : "SF2";
+                e.name = p.stem().u8string();
+                const std::string parentName = p.parent_path().filename().u8string();
+                e.maker = parentName.empty() ? "SFZ Soundbank" : parentName;
+                e.audioIns = 0;
+                e.audioOuts = 2;
+                e.midiIns = 1;
+                e.isSynth = true;
+                e.category = "synth";
+                out.push_back(std::move(e));
+            }
+            return false;
+        });
     }
 }
 
