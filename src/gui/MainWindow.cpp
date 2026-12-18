@@ -4166,6 +4166,8 @@ void MainWindow::updateTitle()
 
 void MainWindow::play()
 {
+    if (!fHost.isPlaying())
+        fHost.relocate(fHost.transportFrame());
     fHost.play();
 }
 
@@ -4188,6 +4190,7 @@ void MainWindow::togglePlay()
         else
         {
             fPlayStartPosition = cur;
+            fHost.relocate(fHost.transportFrame());
         }
         fHost.play();
     }

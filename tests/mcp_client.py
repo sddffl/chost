@@ -94,10 +94,15 @@ check(found["found"] >= 1, "find_plugins finds %d" % found["found"])
 project = call("get_project")
 if project["audio_driver"] != "Dummy":
     call("transport", action="play")
-    time.sleep(1.5)
-    levels = call("get_levels")
+    peak = -120.0
+    for _ in range(8):
+        time.sleep(0.25)
+        levels = call("get_levels")
+        peak = max(peak, levels["master_peak_db"])
+        if peak > -20:
+            break
     call("transport", action="stop")
-    check(levels["master_peak_db"] > -20, "the mix plays: master peak %.1f dB" % levels["master_peak_db"])
+    check(peak > -20, "the mix plays: master peak %.1f dB" % peak)
 
 history = call("get_history")
 check(history["done"] >= 6, "%d steps in the history" % history["done"])

@@ -84,6 +84,7 @@ int main(int argc, char** argv)
         const double want = 60.0 / bpm;
         CHECK(std::fabs(period - want) < 0.03 * want, "session at %.0f BPM: the plugin hears %.1f BPM", bpm, period > 0 ? 60.0 / period : 0.0);
     }
+    host.stop();
 
     // Kernel Director offline consistency + .chost persistence
     std::printf("Kernel Director modulation in offline render & .chost round-trip\n");
@@ -164,6 +165,5 @@ int main(int argc, char** argv)
         fs::remove_all(tmpDir);
     }
 
-    host.stop();
     return check::failures();
 }
