@@ -19,6 +19,7 @@
 #include "control/Tools.h"
 #include "core/Chords.h"
 #include "core/ClipEdit.h"
+#include "core/Director.h"
 #include "core/Scales.h"
 
 #include <QDir>
@@ -1337,6 +1338,376 @@ void Control::call(const QString& tool, const QJsonObject& args, Reply reply)
                 fWaits.push_back({QDateTime::currentDateTime().addMSecs(static_cast<qint64>(seconds * 1000.0)), std::move(reply)});
                 fPoll.start();
                 return; // pollJobs answers
+            }
+        }
+        else if (tool == QLatin1String("get_director") || tool == QLatin1String("set_director_mode")
+                 || tool == QLatin1String("set_section_macros") || tool == QLatin1String("apply_section_action")
+                 || tool == QLatin1String("bind_macro") || tool == QLatin1String("set_section_tracks"))
+        {
+            auto directorJson = [&]() {
+                const chost::DirectorState& dir = session.director();
+                const chost::DirectorEval eval = session.evaluateDirector(w.playhead(), w.maxTrackDuration());
+                const double secPerBar = 240.0 / std::max(1.0, session.tempo());
+                QJsonArray secArr;
+                for (int i = 0; i < static_cast<int>(dir.sections.size()); ++i)
+                {
+                    const chost::DirectorSection& sec = dir.sections[static_cast<size_t>(i)];
+                    QJsonObject macrosObj;
+                    for (int m = 0; m < chost::kMacroCount; ++m)
+                    {
+                        const auto& r = sec.macros[static_cast<size_t>(m)];
+                        macrosObj.insert(QString::fromLatin1(chost::macroName(static_cast<chost::MacroId>(m))),
+                                         QJsonObject{{QStringLiteral("start"), r.start}, {QStringLiteral("end"), r.end}});
+                    }
+                    QJsonArray ovArr;
+                    for (const chost::DirectorTrackOverride& ov : sec.trackOverrides)
+                    {
+                        const int ti = session.trackOf(ov.track);
+                        if (ti >= 0)
+                            ovArr.append(QJsonObject{{QStringLiteral("track"), ti},
+                                                     {QStringLiteral("muted"), ov.muted},
+                                                     {QStringLiteral("gain_db"), ov.gainDb}});
+                    }
+                    secArr.append(QJsonObject{
+                        {QStringLiteral("index"), i},
+                        {QStringLiteral("name"), QString::fromStdString(sec.name)},
+                        {QStringLiteral("start_seconds"), sec.startSeconds},
+                        {QStringLiteral("bar"), 1.0 + sec.startSeconds / secPerBar},
+                        {QStringLiteral("energy_shape"), QString::fromLatin1(chost::shapeName(sec.energyShape))},
+                        {QStringLiteral("scale_mode"), QString::fromLatin1(chost::scaleName(sec.scaleMode))},
+                        {QStringLiteral("directive"), QString::fromStdString(sec.directive)},
+                        {QStringLiteral("macros"), macrosObj},
+                        {QStringLiteral("track_overrides"), ovArr}
+                    });
+                }
+                QJsonArray bindArr;
+                for (int i = 0; i < static_cast<int>(dir.bindings.size()); ++i)
+                {
+                    const chost::MacroBinding& b = dir.bindings[static_cast<size_t>(i)];
+                    const int ti = session.trackOf(b.track);
+                    QJsonObject bo{
+                        {QStringLiteral("index"), i},
+                        {QStringLiteral("macro"), QString::fromLatin1(chost::macroName(b.macro))},
+                        {QStringLiteral("target"), QString::fromLatin1(chost::targetName(b.target))},
+                        {QStringLiteral("track"), ti},
+                        {QStringLiteral("min"), b.minValue},
+                        {QStringLiteral("max"), b.maxValue},
+                        {QStringLiteral("base"), b.baseValue},
+                        {QStringLiteral("inverted"), b.inverted}
+                    };
+                    if (b.target == chost::BindingTarget::SendLevel)
+                        bo.insert(QStringLiteral("bus"), session.trackOf(b.targetUid));
+                    else if (b.target == chost::BindingTarget::PluginParam && ti >= 0)
+                    {
+                        const int pid = session.pluginIdOf(b.targetUid);
+                        const chost::Track& tr = tracks[static_cast<size_t>(ti)];
+                        if (tr.kind == chost::TrackKind::Instrument && tr.instrument == pid)
+                            bo.insert(QStringLiteral("instrument"), true);
+                        else
+                        {
+                            const auto it = std::find(tr.inserts.begin(), tr.inserts.end(), static_cast<uint>(pid));
+                            if (it != tr.inserts.end())
+                                bo.insert(QStringLiteral("insert"), static_cast<int>(it - tr.inserts.begin()));
+                        }
+                        bo.insert(QStringLiteral("param_index"), static_cast<int>(b.paramIndex));
+                        bo.insert(QStringLiteral("param_name"), QString::fromStdString(b.paramName));
+                    }
+                    bindArr.append(bo);
+                }
+                return QJsonObject{
+                    {QStringLiteral("enabled"), dir.enabled},
+                    {QStringLiteral("follow_playhead"), dir.followPlayhead},
+                    {QStringLiteral("hold_section"), dir.holdSection},
+                    {QStringLiteral("current_section"), eval.sectionIndex},
+                    {QStringLiteral("current_energy"), eval.energy},
+                    {QStringLiteral("sections"), secArr},
+                    {QStringLiteral("bindings"), bindArr}
+                };
+            };
+
+            auto ensureSections = [&](chost::DirectorState& dir) {
+                if (dir.sections.empty())
+                    chost::syncDirectorSections(dir, session.markers());
+                if (dir.sections.empty())
+                {
+                    chost::DirectorSection def;
+                    def.name = "全曲";
+                    dir.sections.push_back(def);
+                }
+            };
+
+            if (tool == QLatin1String("get_director"))
+            {
+                result = directorJson();
+            }
+            else if (tool == QLatin1String("set_director_mode"))
+            {
+                chost::DirectorState dir = session.director();
+                ensureSections(dir);
+                if (has("enabled"))
+                    dir.enabled = args.value(QStringLiteral("enabled")).toBool();
+                if (has("follow_playhead"))
+                    dir.followPlayhead = args.value(QStringLiteral("follow_playhead")).toBool();
+                if (has("hold_section"))
+                {
+                    const int hs = args.value(QStringLiteral("hold_section")).toInt(-1);
+                    if (hs < 0 || hs >= static_cast<int>(dir.sections.size()))
+                        throw Fail{QStringLiteral("hold_section %1 out of range").arg(hs)};
+                    dir.holdSection = hs;
+                }
+                session.setDirector(dir);
+                session.evaluateDirector(w.playhead(), w.maxTrackDuration());
+                w.fHistory->record(QStringLiteral("Kernel 导演模式"));
+                if (has("jump_section"))
+                {
+                    const int js = args.value(QStringLiteral("jump_section")).toInt(-1);
+                    if (js < 0 || js >= static_cast<int>(dir.sections.size()))
+                        throw Fail{QStringLiteral("jump_section %1 out of range").arg(js)};
+                    w.seek(dir.sections[static_cast<size_t>(js)].startSeconds);
+                }
+                w.refreshMixState();
+                w.refreshKernel();
+                result = directorJson();
+            }
+            else if (tool == QLatin1String("set_section_macros"))
+            {
+                chost::DirectorState dir = session.director();
+                ensureSections(dir);
+                const bool allSec = args.value(QStringLiteral("all_sections")).toBool(false);
+                const int secIdx = args.value(QStringLiteral("section")).toInt(0);
+                if (!allSec && (secIdx < 0 || secIdx >= static_cast<int>(dir.sections.size())))
+                    throw Fail{QStringLiteral("section %1 out of range").arg(secIdx)};
+
+                chost::EnergyShape newShape = chost::EnergyShape::Hold;
+                bool hasShape = false;
+                if (has("energy_shape"))
+                {
+                    const std::string s = args.value(QStringLiteral("energy_shape")).toString().toStdString();
+                    if (!chost::parseShape(s, newShape))
+                        throw Fail{QStringLiteral("unknown energy_shape \"%1\"").arg(QString::fromStdString(s))};
+                    hasShape = true;
+                }
+                chost::DirectorScale newScale = chost::DirectorScale::Written;
+                bool hasScale = false;
+                if (has("scale_mode"))
+                {
+                    const std::string s = args.value(QStringLiteral("scale_mode")).toString().toStdString();
+                    if (!chost::parseDirectorScale(s, newScale))
+                        throw Fail{QStringLiteral("unknown scale_mode \"%1\"").arg(QString::fromStdString(s))};
+                    hasScale = true;
+                }
+
+                const int begin = allSec ? 0 : secIdx;
+                const int end = allSec ? static_cast<int>(dir.sections.size()) : secIdx + 1;
+                for (int i = begin; i < end; ++i)
+                {
+                    chost::DirectorSection& sec = dir.sections[static_cast<size_t>(i)];
+                    if (has("name") && !allSec)
+                        sec.name = args.value(QStringLiteral("name")).toString().toStdString();
+                    if (hasShape)
+                        sec.energyShape = newShape;
+                    if (hasScale)
+                        sec.scaleMode = newScale;
+                    if (has("directive"))
+                        sec.directive = args.value(QStringLiteral("directive")).toString().toStdString();
+                    if (has("macros"))
+                    {
+                        const QJsonObject mObj = args.value(QStringLiteral("macros")).toObject();
+                        for (auto it = mObj.begin(); it != mObj.end(); ++it)
+                        {
+                            chost::MacroId mid = chost::MacroId::Energy;
+                            if (!chost::parseMacro(it.key().toStdString(), mid))
+                                throw Fail{QStringLiteral("unknown macro \"%1\"").arg(it.key())};
+                            auto& rng = sec.macros[static_cast<size_t>(mid)];
+                            if (it.value().isDouble())
+                            {
+                                const float v = std::clamp(static_cast<float>(it.value().toDouble()), 0.0f, 100.0f);
+                                rng.start = rng.end = v;
+                            }
+                            else if (it.value().isObject())
+                            {
+                                const QJsonObject ro = it.value().toObject();
+                                if (ro.contains(QStringLiteral("start")))
+                                    rng.start = std::clamp(static_cast<float>(ro.value(QStringLiteral("start")).toDouble()), 0.0f, 100.0f);
+                                if (ro.contains(QStringLiteral("end")))
+                                    rng.end = std::clamp(static_cast<float>(ro.value(QStringLiteral("end")).toDouble()), 0.0f, 100.0f);
+                            }
+                            else
+                            {
+                                throw Fail{QStringLiteral("macro \"%1\" must be a number or {start, end}").arg(it.key())};
+                            }
+                        }
+                    }
+                }
+                session.setDirector(dir);
+                session.evaluateDirector(w.playhead(), w.maxTrackDuration());
+                w.fHistory->record(QStringLiteral("Kernel 段落参数"));
+                w.refreshMixState();
+                w.refreshKernel();
+                result = directorJson();
+            }
+            else if (tool == QLatin1String("apply_section_action"))
+            {
+                chost::DirectorState dir = session.director();
+                ensureSections(dir);
+                const int secIdx = args.value(QStringLiteral("section")).toInt(0);
+                const QString scope = args.value(QStringLiteral("scope")).toString(QStringLiteral("section"));
+                if (scope != QLatin1String("section") && scope != QLatin1String("song"))
+                    throw Fail{QStringLiteral("scope must be section or song")};
+                const bool wholeSong = (scope == QLatin1String("song"));
+                if (!wholeSong && (secIdx < 0 || secIdx >= static_cast<int>(dir.sections.size())))
+                    throw Fail{QStringLiteral("section %1 out of range").arg(secIdx)};
+                const QString action = args.value(QStringLiteral("action")).toString();
+                if (!chost::applyDirectorAction(dir, secIdx, action.toStdString(), wholeSong, tracks))
+                    throw Fail{QStringLiteral("unknown action \"%1\"").arg(action)};
+                session.setDirector(dir);
+                session.evaluateDirector(w.playhead(), w.maxTrackDuration());
+                w.fHistory->record(QStringLiteral("Kernel %1").arg(action));
+                w.refreshMixState();
+                w.refreshKernel();
+                result = directorJson();
+            }
+            else if (tool == QLatin1String("bind_macro"))
+            {
+                if (args.value(QStringLiteral("auto_bind")).toBool(false))
+                {
+                    const int added = session.autoBindDirectorMacros();
+                    session.evaluateDirector(w.playhead(), w.maxTrackDuration());
+                    w.fHistory->record(QStringLiteral("Kernel 智能绑定"));
+                    w.refreshKernel();
+                    QJsonObject d = directorJson();
+                    d.insert(QStringLiteral("added"), added);
+                    result = d;
+                }
+                else if (args.value(QStringLiteral("clear_all")).toBool(false))
+                {
+                    chost::DirectorState dir = session.director();
+                    dir.bindings.clear();
+                    session.setDirector(dir);
+                    session.evaluateDirector(w.playhead(), w.maxTrackDuration());
+                    w.fHistory->record(QStringLiteral("清空 Kernel 宏绑定"));
+                    w.refreshMixState();
+                    w.refreshKernel();
+                    result = directorJson();
+                }
+                else if (has("remove_index"))
+                {
+                    chost::DirectorState dir = session.director();
+                    const int idx = args.value(QStringLiteral("remove_index")).toInt(-1);
+                    if (idx < 0 || idx >= static_cast<int>(dir.bindings.size()))
+                        throw Fail{QStringLiteral("remove_index %1 out of range").arg(idx)};
+                    dir.bindings.erase(dir.bindings.begin() + idx);
+                    session.setDirector(dir);
+                    session.evaluateDirector(w.playhead(), w.maxTrackDuration());
+                    w.fHistory->record(QStringLiteral("移除 Kernel 宏绑定"));
+                    w.refreshMixState();
+                    w.refreshKernel();
+                    result = directorJson();
+                }
+                else
+                {
+                    chost::MacroId mid = chost::MacroId::Energy;
+                    const std::string mStr = args.value(QStringLiteral("macro")).toString().toStdString();
+                    if (!chost::parseMacro(mStr, mid))
+                        throw Fail{QStringLiteral("valid macro is required")};
+                    chost::BindingTarget bt = chost::BindingTarget::TrackVolume;
+                    const std::string tStr = args.value(QStringLiteral("target")).toString().toStdString();
+                    if (!chost::parseBindingTarget(tStr, bt))
+                        throw Fail{QStringLiteral("target must be track_volume, send_level, or plugin_param")};
+                    const int ti = trackArg();
+                    chost::MacroBinding b;
+                    b.macro = mid;
+                    b.target = bt;
+                    b.track = tracks[static_cast<size_t>(ti)].uid;
+                    b.inverted = args.value(QStringLiteral("inverted")).toBool(false);
+                    if (bt == chost::BindingTarget::TrackVolume)
+                    {
+                        b.minValue = static_cast<float>(args.value(QStringLiteral("min")).toDouble(-6.0));
+                        b.maxValue = static_cast<float>(args.value(QStringLiteral("max")).toDouble(2.0));
+                    }
+                    else if (bt == chost::BindingTarget::SendLevel)
+                    {
+                        const int bi = args.value(QStringLiteral("bus")).toInt(-1);
+                        if (bi < 0 || bi >= static_cast<int>(tracks.size()) || tracks[static_cast<size_t>(bi)].kind != chost::TrackKind::Bus)
+                            throw Fail{QStringLiteral("valid bus index is required for send_level")};
+                        b.targetUid = tracks[static_cast<size_t>(bi)].uid;
+                        b.minValue = static_cast<float>(args.value(QStringLiteral("min")).toDouble(-14.0));
+                        b.maxValue = static_cast<float>(args.value(QStringLiteral("max")).toDouble(4.0));
+                    }
+                    else
+                    {
+                        const uint pid = pluginArg(ti);
+                        const chost::Uid pUid = session.pluginUidOf(pid);
+                        if (pUid == 0)
+                            throw Fail{QStringLiteral("plugin uid unavailable")};
+                        const QJsonValue pv = args.value(QStringLiteral("param"));
+                        const std::string pQuery = pv.isDouble() ? std::to_string(pv.toInt()) : pv.toString().toStdString();
+                        const int pIdx = host.findParameter(pid, pQuery);
+                        if (pIdx < 0)
+                            throw Fail{QStringLiteral("parameter \"%1\" not found").arg(QString::fromStdString(pQuery))};
+                        const std::vector<chost::ParamInfo> params = host.parameters(pid);
+                        const auto pIt = std::find_if(params.begin(), params.end(),
+                                                      [pIdx](const chost::ParamInfo& info) { return info.index == static_cast<uint32_t>(pIdx); });
+                        if (pIt == params.end())
+                            throw Fail{QStringLiteral("parameter \"%1\" is not enabled").arg(QString::fromStdString(pQuery))};
+                        const chost::ParamInfo& pInfo = *pIt;
+                        b.targetUid = pUid;
+                        b.paramIndex = pInfo.index;
+                        b.paramName = pInfo.name;
+                        b.baseValue = host.parameterValue(pid, pInfo.index);
+                        b.minValue = static_cast<float>(args.value(QStringLiteral("min")).toDouble(pInfo.min));
+                        b.maxValue = static_cast<float>(args.value(QStringLiteral("max")).toDouble(pInfo.max));
+                    }
+                    chost::DirectorState dir = session.director();
+                    dir.bindings.push_back(std::move(b));
+                    session.setDirector(dir);
+                    session.evaluateDirector(w.playhead(), w.maxTrackDuration());
+                    w.fHistory->record(QStringLiteral("添加 Kernel 宏绑定"));
+                    w.refreshMixState();
+                    w.refreshKernel();
+                    result = directorJson();
+                }
+            }
+            else if (tool == QLatin1String("set_section_tracks"))
+            {
+                chost::DirectorState dir = session.director();
+                ensureSections(dir);
+                const int secIdx = args.value(QStringLiteral("section")).toInt(-1);
+                if (secIdx < 0 || secIdx >= static_cast<int>(dir.sections.size()))
+                    throw Fail{QStringLiteral("section %1 out of range").arg(secIdx)};
+                chost::DirectorSection& sec = dir.sections[static_cast<size_t>(secIdx)];
+                const QJsonArray ovs = args.value(QStringLiteral("overrides")).toArray();
+                for (const QJsonValue& item : ovs)
+                {
+                    const QJsonObject o = item.toObject();
+                    const int ti = o.value(QStringLiteral("track")).toInt(-1);
+                    if (ti < 0 || ti >= static_cast<int>(tracks.size()))
+                        throw Fail{QStringLiteral("track %1 out of range").arg(ti)};
+                    const chost::Uid tUid = tracks[static_cast<size_t>(ti)].uid;
+                    auto it = std::find_if(sec.trackOverrides.begin(), sec.trackOverrides.end(),
+                                           [tUid](const chost::DirectorTrackOverride& x) { return x.track == tUid; });
+                    if (o.value(QStringLiteral("clear")).toBool(false))
+                    {
+                        if (it != sec.trackOverrides.end())
+                            sec.trackOverrides.erase(it);
+                        continue;
+                    }
+                    if (it == sec.trackOverrides.end())
+                    {
+                        sec.trackOverrides.push_back({tUid, false, 0.0f});
+                        it = std::prev(sec.trackOverrides.end());
+                    }
+                    if (o.contains(QStringLiteral("muted")))
+                        it->muted = o.value(QStringLiteral("muted")).toBool();
+                    if (o.contains(QStringLiteral("gain_db")))
+                        it->gainDb = std::clamp(static_cast<float>(o.value(QStringLiteral("gain_db")).toDouble()), -60.0f, 12.0f);
+                }
+                session.setDirector(dir);
+                session.evaluateDirector(w.playhead(), w.maxTrackDuration());
+                w.fHistory->record(QStringLiteral("Kernel 段落轨道设置"));
+                w.refreshMixState();
+                w.refreshKernel();
+                result = directorJson();
             }
         }
         else

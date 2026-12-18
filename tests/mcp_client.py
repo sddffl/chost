@@ -232,6 +232,30 @@ check(call("get_project")["metronome"], "get_project says so")
 call("set_metronome", on=False)
 check(not call("get_project")["metronome"], "metronome off")
 
+# Kernel Director: auto-bind, enable, edit section macros/curves, semantic action, track overrides, persist & undo
+bound = call("bind_macro", auto_bind=True)
+check(bound["added"] >= 1 and len(bound["bindings"]) >= 1, "kernel auto-bound %d macro targets" % bound["added"])
+d_on = call("set_director_mode", enabled=True, follow_playhead=True)
+check(d_on["enabled"] and len(d_on["sections"]) == 2, "director enabled with 2 synced marker sections")
+d_set = call("set_section_macros", section=0, energy_shape="stairs", scale_mode="minor", directive="build up",
+             macros={"energy": {"start": 30, "end": 90}})
+check(d_set["sections"][0]["energy_shape"] == "stairs" and d_set["sections"][0]["directive"] == "build up"
+      and d_set["sections"][0]["macros"]["energy"]["end"] == 90, "section macros and directive updated")
+d_act = call("apply_section_action", action="darker", section=0, scope="section")
+check(d_act["sections"][0]["macros"]["bright"]["start"] < 55, "darker action lowered bright")
+d_ov = call("set_section_tracks", section=0, overrides=[{"track": 0, "gain_db": -3.0}])
+check(abs(d_ov["sections"][0]["track_overrides"][0]["gain_db"] + 3.0) < 0.01, "section track override applied")
+path3 = os.path.abspath("mcp_director.chost")
+call("save_project", path=path3)
+call("new_project")
+call("open_project", path=path3)
+d_reopen = call("get_director")
+check(d_reopen["enabled"] and d_reopen["sections"][0]["directive"] == "build up"
+      and len(d_reopen["bindings"]) >= 1, "director state and bindings persisted across save/open")
+call("set_section_macros", section=0, directive="edited note")
+call("undo")
+check(call("get_director")["sections"][0]["directive"] == "build up", "undo reverts director change")
+
 proc.stdin.close()
 proc.wait(timeout=10)
 print("MCP TEST PASSED")

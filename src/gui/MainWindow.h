@@ -179,6 +179,7 @@ private:
     void renameMarker(int marker);
     void jumpToMarker(int direction);            // the next (1) or previous (-1) one from the playhead
     void refreshMarkers();
+    void refreshKernel();
     QString editFolder() const;                  // where edited clips are written
     void dropFiles(const QStringList& paths, int track);
     void refreshClick();       // the metronome follows the tempo and the song's length

@@ -214,6 +214,8 @@ int main(int argc, char* argv[])
     for (uint64_t done = 0; done < total;)
     {
         const uint32_t frames = uint32_t(std::min<uint64_t>(block, total - done));
+        if (session.director().enabled)
+            session.evaluateDirector(static_cast<double>(done) / static_cast<double>(rate), seconds);
         host.renderBlock(left.data(), right.data(), block);
         if (done == 0)
         {

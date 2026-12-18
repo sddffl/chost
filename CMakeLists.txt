@@ -37,7 +37,7 @@ endif()
 find_package(Threads REQUIRED)
 
 # the core is compiled once and linked against either flavour of carla
-add_library(chost_core_objects OBJECT src/core/HostEngine.cpp src/core/AudioConvert.cpp src/core/MidiFile.cpp src/core/Session.cpp src/core/Chords.cpp src/core/Scales.cpp src/core/Score.cpp src/core/ClipEdit.cpp src/core/Click.cpp src/core/Loudness.cpp src/core/MixBalance.cpp src/core/RemasterProtocol.cpp src/core/AutoStrip.cpp)
+add_library(chost_core_objects OBJECT src/core/HostEngine.cpp src/core/AudioConvert.cpp src/core/MidiFile.cpp src/core/Session.cpp src/core/Director.cpp src/core/Chords.cpp src/core/Scales.cpp src/core/Score.cpp src/core/ClipEdit.cpp src/core/Click.cpp src/core/Loudness.cpp src/core/MixBalance.cpp src/core/RemasterProtocol.cpp src/core/AutoStrip.cpp)
 target_include_directories(chost_core_objects PUBLIC src)
 target_include_directories(chost_core_objects PRIVATE third_party/dr_libs)
 target_compile_definitions(chost_core_objects PUBLIC REAL_BUILD)
@@ -125,6 +125,7 @@ if(CHOST_BUILD_GUI)
         src/gui/ScoreDialog.cpp src/gui/ScoreDialog.h
         src/gui/SampleEditor.cpp src/gui/SampleEditor.h
         src/gui/LowerZone.cpp src/gui/LowerZone.h
+        src/gui/KernelPanel.cpp src/gui/KernelPanel.h
         src/control/Tools.cpp src/control/Tools.h)
     target_compile_definitions(chost PRIVATE CHOST_VERSION="${PROJECT_VERSION}" CHOST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(chost PRIVATE chost_core Qt6::Widgets Qt6::Network)

@@ -27,6 +27,7 @@
 #include "TuneDialog.h"
 #include "Widgets.h"
 #include "LowerZone.h"
+#include "KernelPanel.h"
 #include "SampleEditor.h"
 #include "core/AudioConvert.h"
 #include "core/AutoStrip.h"
@@ -729,6 +730,33 @@ QWidget* MainWindow::buildLowerZone()
         if (fArrange)
             fArrange->setRange(s, e);
     });
+    if (fLowerZone->kernelPanel())
+    {
+        connect(fLowerZone->kernelPanel(), &KernelPanel::directorEdited, this,
+                [this](const chost::DirectorState& state, const QString& undoText, const QString& mergeKey) {
+                    fSession.setDirector(state);
+                    fSession.evaluateDirector(playhead(), maxTrackDuration());
+                    fHistory->record(undoText, mergeKey);
+                    refreshMixState();
+                    refreshKernel();
+                });
+        connect(fLowerZone->kernelPanel(), &KernelPanel::jumpRequested, this, &MainWindow::seek);
+        connect(fLowerZone->kernelPanel(), &KernelPanel::autoBindRequested, this, [this] {
+            fSession.autoBindDirectorMacros();
+            fSession.evaluateDirector(playhead(), maxTrackDuration());
+            fHistory->record(QStringLiteral("Kernel 智能绑定"));
+            refreshKernel();
+        });
+        connect(fLowerZone->kernelPanel(), &KernelPanel::addSectionRequested, this, [this] {
+            addMarker(playhead());
+        });
+        connect(fLowerZone->kernelPanel(), &KernelPanel::syncMarkersRequested, this, [this] {
+            fSession.syncDirectorFromMarkers();
+            fSession.evaluateDirector(playhead(), maxTrackDuration());
+            fHistory->record(QStringLiteral("同步段落标记"));
+            refreshKernel();
+        });
+    }
     return fLowerZone;
 }
 
@@ -883,6 +911,9 @@ void MainWindow::tick()
     const double rate = fHost.sampleRate();
     const double seconds = rate > 0.0 ? static_cast<double>(fHost.transportFrame()) / rate : 0.0;
     const bool playing = fHost.isPlaying();
+    const double maxDur = maxTrackDuration();
+    if (fSession.director().enabled || fSession.directorApplied())
+        fSession.evaluateDirector(seconds, maxDur);
     setPlayhead(seconds);
 
     if (fTapeDeck)
@@ -897,11 +928,11 @@ void MainWindow::tick()
             fTapeDeck->setTrackName(QStringLiteral("MASTER BUS"));
     }
 
-    const double maxDur = maxTrackDuration();
+    const double maxDurForLoop = maxDur;
     if (fLoopEnabled)
     {
         const double targetStart = (fRangeEndSec > fRangeStartSec + 0.1) ? fRangeStartSec : 0.0;
-        const double targetEnd = (fRangeEndSec > fRangeStartSec + 0.1) ? fRangeEndSec : maxDur;
+        const double targetEnd = (fRangeEndSec > fRangeStartSec + 0.1) ? fRangeEndSec : maxDurForLoop;
         if (targetEnd > targetStart + 0.05)
         {
             if ((playing && seconds >= targetEnd - 0.02) || (!playing && fWasPlaying && seconds >= targetEnd - 0.5))
@@ -1974,6 +2005,13 @@ void MainWindow::refreshMarkers()
     for (const chost::Marker& m : fSession.markers())
         list.push_back({m.seconds, QString::fromStdString(m.name)});
     fArrange->setMarkers(list);
+    refreshKernel();
+}
+
+void MainWindow::refreshKernel()
+{
+    if (fLowerZone && fLowerZone->kernelPanel())
+        fLowerZone->kernelPanel()->refresh(fSession, fHost, playhead(), maxTrackDuration());
 }
 
 void MainWindow::dropFiles(const QStringList& paths, int track)
@@ -3512,6 +3550,7 @@ void MainWindow::refreshSongInfo()
         fChordPad->setSong(QString::fromStdString(fSession.key()), fSession.tempo());
     if (fScoreDialog)
         fScoreDialog->setSong(QString::fromStdString(fSession.key()), fSession.tempo());
+    refreshKernel();
 }
 
 void MainWindow::analyzeSong(bool quiet)
@@ -4111,6 +4150,8 @@ void MainWindow::afterUndo()
     if (fSelected >= count)
         fSelected = count - 1;
     fArrange->setTempo(fSession.tempo());
+    if (fSession.director().enabled || fSession.directorApplied())
+        fSession.evaluateDirector(playhead(), maxTrackDuration());
     refreshTracks();
     refreshMixState();
     refreshSongInfo();
@@ -4187,6 +4228,12 @@ void MainWindow::setPlayhead(double seconds)
         fLowerZone->sampleEditor()->setPlayhead(seconds);
     if (fLowerZone && fLowerZone->pianoRoll())
         fLowerZone->pianoRoll()->setPlayhead(seconds);
+    if (fLowerZone && fLowerZone->kernelPanel())
+    {
+        if (fSession.director().enabled || fSession.directorApplied())
+            fSession.evaluateDirector(seconds, maxTrackDuration());
+        fLowerZone->kernelPanel()->setPlayhead(seconds, maxTrackDuration(), fSession.lastDirectorEval());
+    }
     if (fChordPad)
         fChordPad->setPlayhead(seconds, playing);
 

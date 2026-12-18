@@ -398,6 +398,75 @@ static const char* const kTools = R"json([
   "inputSchema": {"type": "object", "properties": {
     "timeout_seconds": {"type": "number", "minimum": 1, "maximum": 110, "description": "Default 50."}
   }}
+},
+{
+  "name": "get_director",
+  "description": "Returns the Kernel Director state: enabled, follow_playhead, hold_section, current_section, current_energy, all sections (with energy_shape, scale_mode, directive, macros, track_overrides), and all cross-track macro bindings.",
+  "inputSchema": {"type": "object", "properties": {}}
+},
+{
+  "name": "set_director_mode",
+  "description": "Turns Kernel Director on or bypassed, switches follow_playhead / hold_section, or jumps the playhead to a section.",
+  "inputSchema": {"type": "object", "properties": {
+    "enabled": {"type": "boolean"},
+    "follow_playhead": {"type": "boolean"},
+    "hold_section": {"type": "integer", "minimum": 0},
+    "jump_section": {"type": "integer", "minimum": 0}
+  }}
+},
+{
+  "name": "set_section_macros",
+  "description": "Sets macro ranges (0..100, either a number or {start, end}), energy_shape, scale_mode, name or directive on a section (or all_sections). Syncs from markers if sections are empty. Undoable.",
+  "inputSchema": {"type": "object", "properties": {
+    "section": {"type": "integer", "minimum": 0, "description": "Section index from get_director; default 0."},
+    "all_sections": {"type": "boolean", "description": "Apply to every section."},
+    "name": {"type": "string"},
+    "energy_shape": {"type": "string", "enum": ["hold", "hit", "stairs", "arc", "late", "dip", "cut"]},
+    "scale_mode": {"type": "string", "enum": ["written", "major", "minor", "pentatonic", "phrygian", "locrian"]},
+    "directive": {"type": "string", "description": "Director note for this section."},
+    "macros": {"type": "object", "description": "Map of macro name (energy, density, bright, space, tension, drive, morph, weight) to number or {start, end}."}
+  }}
+},
+{
+  "name": "apply_section_action",
+  "description": "Applies one of the 12 Kernel semantic actions (+energy, -energy, harder, softer, darker, brighter, denser, sparser, build, break, fill, strip) to a section or the whole song. Undoable.",
+  "inputSchema": {"type": "object", "properties": {
+    "action": {"type": "string", "enum": ["+energy", "-energy", "harder", "softer", "darker", "brighter", "denser", "sparser", "build", "break", "fill", "strip"]},
+    "section": {"type": "integer", "minimum": 0, "description": "Default 0."},
+    "scope": {"type": "string", "enum": ["section", "song"], "description": "Default section."}
+  }, "required": ["action"]}
+},
+{
+  "name": "bind_macro",
+  "description": "Manages Kernel cross-track macro bindings: auto_bind: true scans tracks/sends/plugins automatically; remove_index or clear_all removes bindings; or specify macro, target (track_volume, send_level, plugin_param), track, bus/insert/instrument, param, min, max, inverted to add one. Undoable.",
+  "inputSchema": {"type": "object", "properties": {
+    "auto_bind": {"type": "boolean"},
+    "remove_index": {"type": "integer", "minimum": 0},
+    "clear_all": {"type": "boolean"},
+    "macro": {"type": "string", "enum": ["energy", "density", "bright", "space", "tension", "drive", "morph", "weight"]},
+    "target": {"type": "string", "enum": ["track_volume", "send_level", "plugin_param"]},
+    "track": {"type": "integer", "minimum": 0},
+    "bus": {"type": "integer", "minimum": 0},
+    "insert": {"type": "integer", "minimum": 0},
+    "instrument": {"type": "boolean"},
+    "param": {"description": "Parameter name or index for plugin_param."},
+    "min": {"type": "number"},
+    "max": {"type": "number"},
+    "inverted": {"type": "boolean"}
+  }}
+},
+{
+  "name": "set_section_tracks",
+  "description": "Sets per-section track mute or gain_db overrides (used by the Kernel Director without altering base faders). Undoable.",
+  "inputSchema": {"type": "object", "properties": {
+    "section": {"type": "integer", "minimum": 0},
+    "overrides": {"type": "array", "items": {"type": "object", "properties": {
+      "track": {"type": "integer", "minimum": 0},
+      "muted": {"type": "boolean"},
+      "gain_db": {"type": "number", "minimum": -60, "maximum": 12},
+      "clear": {"type": "boolean"}
+    }, "required": ["track"]}}
+  }, "required": ["section", "overrides"]}
 }
 ])json";
 
@@ -423,7 +492,9 @@ QString instructions()
         "Every change shows up in the chost window at once and can be undone (undo, or Ctrl+Z in chost). "
         "AI jobs (ai_*) and export_mix run in the background: follow them with wait_for_jobs. "
         "Saving, opening another project and starting a new one only happen when asked to; never discard unsaved work "
-        "without the user's go-ahead. Files are full paths on the user's computer.");
+        "without the user's go-ahead. Files are full paths on the user's computer. "
+        "The Kernel Director tools (get_director, set_director_mode, set_section_macros, apply_section_action, bind_macro, "
+        "set_section_tracks) control section energy shapes, cross-track macro modulation, and semantic arrangement actions.");
 }
 
 int protocolVersion()

@@ -1,5 +1,6 @@
 #include "LowerZone.h"
 
+#include "KernelPanel.h"
 #include "SampleEditor.h"
 #include "PianoRoll.h"
 #include "Theme.h"
@@ -32,6 +33,10 @@ LowerZone::LowerZone(QWidget* mixConsoleWidget, QWidget* parent)
     fPianoRoll = new PianoRoll(this);
     fStack->addWidget(fPianoRoll);
 
+    // Page 3: Kernel Director (Sentinel 2 style section/macro/energy oscilloscope)
+    fKernelPanel = new KernelPanel(this);
+    fStack->addWidget(fKernelPanel);
+
     rootLayout->addWidget(fStack, 1);
 
     // Bottom tab bar bar styled like Cubase Lower Zone
@@ -55,6 +60,7 @@ LowerZone::LowerZone(QWidget* mixConsoleWidget, QWidget* parent)
     fTabBar->addTab(QStringLiteral("采样器控制"));
     fTabBar->addTab(QStringLiteral("调谐音频"));
     fTabBar->addTab(QStringLiteral("键盘"));
+    fTabBar->addTab(QStringLiteral("Kernel 导演"));
 
     connect(fTabBar, &QTabBar::currentChanged, this, [this](int idx) {
         int stackIdx = 0;
@@ -62,6 +68,8 @@ LowerZone::LowerZone(QWidget* mixConsoleWidget, QWidget* parent)
             stackIdx = TabMixConsole;
         else if (idx == 1)
             stackIdx = TabEditor;
+        else if (idx == 5)
+            stackIdx = TabKernel;
         else if (idx >= 2)
             stackIdx = TabPianoRoll;
 
@@ -91,6 +99,11 @@ void LowerZone::setCurrentTab(TabIndex index)
     {
         fTabBar->setCurrentIndex(4);
         fStack->setCurrentIndex(TabPianoRoll);
+    }
+    else if (index == TabKernel)
+    {
+        fTabBar->setCurrentIndex(5);
+        fStack->setCurrentIndex(TabKernel);
     }
 }
 

@@ -3,6 +3,7 @@
 #include "MidiFile.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -29,6 +30,9 @@ bool Session::init()
     fHost.setTempo(fTempo);
     fKey.clear();
     fMarkers.clear();
+    fDirector = DirectorState{};
+    fLastDirectorEval = DirectorEval{};
+    resetDirectorModulation(false);
     fClick = fClickInstrument = fClickGain = -1;
     fReady = false;
     fError.clear();
@@ -575,13 +579,23 @@ void Session::applyGains()
     };
     for (const Track& t : fTracks)
     {
-        const bool silent = t.muted || (anySolo && t.kind != TrackKind::Bus && !soloed(t));
+        const bool dirMuted = fDirector.enabled && fTrackMuteMod.count(t.uid) ? fTrackMuteMod.at(t.uid) : false;
+        const bool silent = t.muted || dirMuted || (anySolo && t.kind != TrackKind::Bus && !soloed(t));
+        const float gainDb = fDirector.enabled && fTrackGainModDb.count(t.uid) ? fTrackGainModDb.at(t.uid) : 0.0f;
+        const float gainScale = std::pow(10.0f, gainDb / 20.0f);
+        const float effVolume = std::clamp(t.volume * gainScale, 0.0f, 1.27f);
         // Carla's stereo balance moves the far side over rather than dropping it; the gain keeps the power
         // of a centred (mono) part about the same wherever it's panned
-        fHost.setVolume(t.fader, silent ? 0.0f : t.volume / std::sqrt(1.0f + t.pan * t.pan));
+        fHost.setVolume(t.fader, silent ? 0.0f : effVolume / std::sqrt(1.0f + t.pan * t.pan));
         fHost.setPan(t.fader, t.pan);
         for (const Send& send : t.sends)
-            fHost.setVolume(send.gain, send.level); // after the fader: a silent track sends nothing
+        {
+            const float sendDb = (fDirector.enabled && fSendGainModDb.count({t.uid, send.bus}))
+                                     ? fSendGainModDb.at({t.uid, send.bus})
+                                     : 0.0f;
+            const float effSend = std::clamp(send.level * std::pow(10.0f, sendDb / 20.0f), 0.0f, 1.27f);
+            fHost.setVolume(send.gain, effSend); // after the fader: a silent track sends nothing
+        }
     }
     if (fReady)
         fHost.setVolume(fMaster, fMasterVolume);
@@ -734,6 +748,286 @@ void Session::setMarkers(std::vector<Marker> markers)
         m.seconds = std::max(0.0, m.seconds);
     std::stable_sort(markers.begin(), markers.end(), [](const Marker& a, const Marker& b) { return a.seconds < b.seconds; });
     fMarkers = markers;
+    if (!fDirector.sections.empty() || !fMarkers.empty())
+        syncDirectorSections(fDirector, fMarkers);
+}
+
+void Session::setDirector(const DirectorState& state)
+{
+    const bool wasEnabled = fDirector.enabled;
+    fDirector = state;
+    if (!fDirector.enabled && (wasEnabled || fDirectorApplied))
+        resetDirectorModulation(true);
+}
+
+void Session::syncDirectorFromMarkers()
+{
+    syncDirectorSections(fDirector, fMarkers);
+}
+
+void Session::resetDirectorModulation(bool restorePluginParams)
+{
+    if (restorePluginParams && fReady)
+    {
+        for (const MacroBinding& b : fDirector.bindings)
+        {
+            if (b.target != BindingTarget::PluginParam || b.targetUid == 0)
+                continue;
+            const int id = idOf(b.targetUid);
+            if (id >= 0)
+                fHost.setParameter(static_cast<uint>(id), b.paramIndex, b.baseValue);
+        }
+    }
+    fTrackGainModDb.clear();
+    fTrackMuteMod.clear();
+    fSendGainModDb.clear();
+    fAppliedPluginParams.clear();
+    fDirectorApplied = false;
+    if (restorePluginParams && fReady)
+        applyGains();
+}
+
+int Session::autoBindDirectorMacros()
+{
+    auto lowerStr = [](std::string s) {
+        for (char& ch : s)
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        return s;
+    };
+    auto containsAny = [&](const std::string& hay, std::initializer_list<const char*> needles) {
+        for (const char* n : needles)
+            if (hay.find(n) != std::string::npos)
+                return true;
+        return false;
+    };
+    auto hasBinding = [&](MacroId macro, BindingTarget target, Uid track, Uid targetUid, uint32_t paramIndex) {
+        for (const MacroBinding& b : fDirector.bindings)
+            if (b.macro == macro && b.target == target && b.track == track && b.targetUid == targetUid && b.paramIndex == paramIndex)
+                return true;
+        return false;
+    };
+
+    int added = 0;
+    for (const Track& t : fTracks)
+    {
+        if (t.kind != TrackKind::Bus)
+        {
+            const std::string roleName = lowerStr(t.role + " " + t.name);
+            const bool isVocal = containsAny(roleName, {"lead", "vocal", "vocals", "主唱", "人声"});
+            const bool isLow = containsAny(roleName, {"bass", "kick", "drums", "drum", "贝斯", "底鼓", "鼓"});
+
+            if (!hasBinding(MacroId::Energy, BindingTarget::TrackVolume, t.uid, 0, 0))
+            {
+                MacroBinding b;
+                b.macro = MacroId::Energy;
+                b.target = BindingTarget::TrackVolume;
+                b.track = t.uid;
+                b.minValue = isVocal ? -2.0f : -4.0f;
+                b.maxValue = isVocal ? 1.0f : 2.0f;
+                fDirector.bindings.push_back(b);
+                ++added;
+            }
+            if (isLow && !hasBinding(MacroId::Weight, BindingTarget::TrackVolume, t.uid, 0, 0))
+            {
+                MacroBinding b;
+                b.macro = MacroId::Weight;
+                b.target = BindingTarget::TrackVolume;
+                b.track = t.uid;
+                b.minValue = -4.0f;
+                b.maxValue = 3.0f;
+                fDirector.bindings.push_back(b);
+                ++added;
+            }
+        }
+
+        for (const Send& send : t.sends)
+        {
+            if (!hasBinding(MacroId::Space, BindingTarget::SendLevel, t.uid, send.bus, 0))
+            {
+                MacroBinding b;
+                b.macro = MacroId::Space;
+                b.target = BindingTarget::SendLevel;
+                b.track = t.uid;
+                b.targetUid = send.bus;
+                b.minValue = -14.0f;
+                b.maxValue = 4.0f;
+                fDirector.bindings.push_back(b);
+                ++added;
+            }
+        }
+
+        std::vector<uint> plugins = t.inserts;
+        if (t.kind == TrackKind::Instrument && t.instrument >= 0)
+            plugins.push_back(static_cast<uint>(t.instrument));
+
+        for (uint id : plugins)
+        {
+            const RackSlot slot = fHost.slot(id);
+            if (slot.label == kGainLabel)
+                continue;
+            const Uid pUid = uidOf(static_cast<int>(id));
+            if (pUid == 0)
+                continue;
+            const std::string slotText = lowerStr(slot.name);
+            const bool isFxVerb = containsAny(slotText, {"reverb", "verb", "delay", "echo", "pro-r", "valhalla", "混响", "延迟"});
+            const std::vector<ParamInfo> params = fHost.parameters(id);
+
+            bool boundSpace = false, boundBright = false, boundDrive = false, boundMorph = false;
+            for (const ParamInfo& p : params)
+            {
+                if (p.isOutput || p.isBoolean || p.max <= p.min)
+                    continue;
+                const std::string pName = lowerStr(p.name);
+                if (containsAny(pName, {"ceiling", "threshold", "input", "output", "bypass", "active", "enable"}))
+                    continue;
+
+                MacroId picked = MacroId::Energy;
+                bool matched = false;
+                if (!boundSpace && ((isFxVerb && containsAny(pName, {"mix", "wet", "decay", "space", "size", "time"}))
+                                    || containsAny(pName, {"wet", "reverb", "space"})))
+                {
+                    picked = MacroId::Space;
+                    matched = true;
+                    boundSpace = true;
+                }
+                else if (!boundBright && containsAny(pName, {"bright", "air", "high", "cutoff", "presence", "shelf", "tone"}))
+                {
+                    picked = MacroId::Bright;
+                    matched = true;
+                    boundBright = true;
+                }
+                else if (!boundDrive && containsAny(pName, {"drive", "sat", "warm", "punch", "grit", "dist"}))
+                {
+                    picked = MacroId::Drive;
+                    matched = true;
+                    boundDrive = true;
+                }
+                else if (!boundMorph && containsAny(pName, {"morph", "mod", "rate", "depth", "resonance", "width", "feedback"}))
+                {
+                    picked = MacroId::Morph;
+                    matched = true;
+                    boundMorph = true;
+                }
+
+                if (matched && !hasBinding(picked, BindingTarget::PluginParam, t.uid, pUid, p.index))
+                {
+                    const float base = std::clamp(fHost.parameterValue(id, p.index), p.min, p.max);
+                    const float low = std::clamp(p.min + (base - p.min) * 0.4f, p.min, p.max);
+                    const float high = std::clamp(base + (p.max - base) * 0.6f, p.min, p.max);
+                    if (high - low < 1e-4f)
+                        continue;
+                    MacroBinding b;
+                    b.macro = picked;
+                    b.target = BindingTarget::PluginParam;
+                    b.track = t.uid;
+                    b.targetUid = pUid;
+                    b.paramIndex = p.index;
+                    b.paramName = p.name;
+                    b.minValue = low;
+                    b.maxValue = high;
+                    b.baseValue = base;
+                    fDirector.bindings.push_back(b);
+                    ++added;
+                }
+            }
+        }
+    }
+    return added;
+}
+
+DirectorEval Session::evaluateDirector(double seconds, double songDuration)
+{
+    if (!fDirector.enabled)
+    {
+        if (fDirectorApplied)
+            resetDirectorModulation(true);
+        fLastDirectorEval = evaluateDirectorState(fDirector, seconds, songDuration);
+        return fLastDirectorEval;
+    }
+
+    const DirectorEval eval = evaluateDirectorState(fDirector, seconds, songDuration);
+    fLastDirectorEval = eval;
+
+    std::map<Uid, float> nextTrackGain;
+    std::map<Uid, bool> nextTrackMute;
+    std::map<std::pair<Uid, Uid>, float> nextSendGain;
+
+    if (eval.sectionIndex >= 0 && eval.sectionIndex < static_cast<int>(fDirector.sections.size()))
+    {
+        const DirectorSection& sec = fDirector.sections[static_cast<size_t>(eval.sectionIndex)];
+        for (const DirectorTrackOverride& ov : sec.trackOverrides)
+        {
+            if (ov.muted)
+                nextTrackMute[ov.track] = true;
+            if (std::fabs(ov.gainDb) > 1e-5f)
+                nextTrackGain[ov.track] += ov.gainDb;
+        }
+    }
+
+    std::map<std::pair<uint, uint32_t>, float> nextPluginParams;
+    for (const MacroBinding& b : fDirector.bindings)
+    {
+        float norm = std::clamp(eval.macros[static_cast<size_t>(b.macro)] / 100.0f, 0.0f, 1.0f);
+        if (b.inverted)
+            norm = 1.0f - norm;
+        const float val = b.minValue + (b.maxValue - b.minValue) * norm;
+
+        switch (b.target)
+        {
+        case BindingTarget::TrackVolume:
+            nextTrackGain[b.track] += val;
+            break;
+        case BindingTarget::SendLevel:
+            nextSendGain[{b.track, b.targetUid}] += val;
+            break;
+        case BindingTarget::PluginParam:
+        {
+            const int id = idOf(b.targetUid);
+            if (id >= 0)
+                nextPluginParams[{static_cast<uint>(id), b.paramIndex}] = val;
+            break;
+        }
+        }
+    }
+
+    auto mapChanged = [](const auto& a, const auto& b) {
+        if (a.size() != b.size())
+            return true;
+        for (const auto& [k, v] : a)
+        {
+            const auto it = b.find(k);
+            if (it == b.end() || std::fabs(it->second - v) > 1e-4f)
+                return true;
+        }
+        return false;
+    };
+
+    const bool gainsChanged = !fDirectorApplied || (nextTrackMute != fTrackMuteMod)
+                              || mapChanged(nextTrackGain, fTrackGainModDb)
+                              || mapChanged(nextSendGain, fSendGainModDb);
+
+    fTrackGainModDb = std::move(nextTrackGain);
+    fTrackMuteMod = std::move(nextTrackMute);
+    fSendGainModDb = std::move(nextSendGain);
+
+    if (gainsChanged && fReady)
+        applyGains();
+
+    if (fReady)
+    {
+        for (const auto& [key, val] : nextPluginParams)
+        {
+            const auto prev = fAppliedPluginParams.find(key);
+            if (!fDirectorApplied || prev == fAppliedPluginParams.end() || std::fabs(prev->second - val) > 1e-4f)
+            {
+                fHost.setParameter(key.first, key.second, val);
+                fAppliedPluginParams[key] = val;
+            }
+        }
+    }
+
+    fDirectorApplied = true;
+    return eval;
 }
 
 void Session::setTempo(double bpm)
@@ -796,6 +1090,82 @@ bool Session::save(const std::string& path)
         if (t.folded)
             out << "folded\n";
     }
+    if (fDirector.enabled || !fDirector.followPlayhead || fDirector.holdSection != 0
+        || !fDirector.sections.empty() || !fDirector.bindings.empty())
+    {
+        auto escapeNote = [](std::string s) {
+            std::string outStr;
+            outStr.reserve(s.size());
+            for (char ch : s)
+            {
+                if (ch == '\\') outStr += "\\\\";
+                else if (ch == '\n') outStr += "\\n";
+                else if (ch == '\r') outStr += "\\r";
+                else outStr += ch;
+            }
+            return outStr;
+        };
+        out << "director-state " << (fDirector.enabled ? 1 : 0) << " "
+            << (fDirector.followPlayhead ? 1 : 0) << " " << fDirector.holdSection << "\n";
+        for (const DirectorSection& sec : fDirector.sections)
+        {
+            out << "director-section " << sec.startSeconds << " "
+                << static_cast<int>(sec.energyShape) << " "
+                << static_cast<int>(sec.scaleMode);
+            for (const MacroRange& r : sec.macros)
+                out << " " << r.start << " " << r.end;
+            out << "\n";
+            out << "director-section-name " << sec.name << "\n";
+            if (!sec.directive.empty())
+                out << "director-section-note " << escapeNote(sec.directive) << "\n";
+            for (const DirectorTrackOverride& ov : sec.trackOverrides)
+            {
+                const int idx = trackOf(ov.track);
+                if (idx >= 0)
+                    out << "director-section-track " << idx << " " << (ov.muted ? 1 : 0) << " " << ov.gainDb << "\n";
+            }
+        }
+        for (const MacroBinding& b : fDirector.bindings)
+        {
+            const int tIdx = trackOf(b.track);
+            if (tIdx < 0)
+                continue;
+            const Track& tr = fTracks[static_cast<size_t>(tIdx)];
+            int subIdx = 0;
+            bool ok = true;
+            if (b.target == BindingTarget::SendLevel)
+            {
+                subIdx = trackOf(b.targetUid);
+                ok = subIdx >= 0;
+            }
+            else if (b.target == BindingTarget::PluginParam)
+            {
+                const int pid = idOf(b.targetUid);
+                if (pid < 0)
+                {
+                    ok = false;
+                }
+                else if (tr.kind == TrackKind::Instrument && tr.instrument == pid)
+                {
+                    subIdx = -1;
+                }
+                else
+                {
+                    const auto it = std::find(tr.inserts.begin(), tr.inserts.end(), static_cast<uint>(pid));
+                    if (it == tr.inserts.end())
+                        ok = false;
+                    else
+                        subIdx = static_cast<int>(it - tr.inserts.begin());
+                }
+            }
+            if (!ok)
+                continue;
+            out << "director-binding " << static_cast<int>(b.macro) << " "
+                << static_cast<int>(b.target) << " " << tIdx << " " << subIdx << " "
+                << b.paramIndex << " " << b.minValue << " " << b.maxValue << " "
+                << b.baseValue << " " << (b.inverted ? 1 : 0) << " " << b.paramName << "\n";
+        }
+    }
     return static_cast<bool>(out);
 }
 
@@ -821,6 +1191,42 @@ bool Session::load(const std::string& path)
         std::vector<std::pair<int, Send>> sends; // to a track index
     };
     std::vector<Links> links;
+    struct PendingOverride { int trackIdx = -1; bool muted = false; float gainDb = 0.0f; };
+    struct PendingSection {
+        DirectorSection sec;
+        std::vector<PendingOverride> overrides;
+    };
+    struct PendingBinding {
+        int macro = 0;
+        int target = 0;
+        int trackIdx = -1;
+        int subIdx = 0;
+        uint32_t paramIndex = 0;
+        float minVal = 0.0f;
+        float maxVal = 1.0f;
+        float baseVal = 0.0f;
+        int inverted = 0;
+        std::string paramName;
+    };
+    DirectorState loadedDirector;
+    bool hasDirectorData = false;
+    std::vector<PendingSection> pendingSections;
+    std::vector<PendingBinding> pendingBindings;
+    auto unescapeNote = [](const std::string& s) {
+        std::string res;
+        res.reserve(s.size());
+        for (size_t i = 0; i < s.size(); ++i)
+        {
+            if (s[i] == '\\' && i + 1 < s.size())
+            {
+                if (s[i + 1] == 'n') { res += '\n'; ++i; continue; }
+                if (s[i + 1] == 'r') { res += '\r'; ++i; continue; }
+                if (s[i + 1] == '\\') { res += '\\'; ++i; continue; }
+            }
+            res += s[i];
+        }
+        return res;
+    };
     while (std::getline(in, line))
     {
         const auto space = line.find(' ');
@@ -887,6 +1293,56 @@ bool Session::load(const std::string& path)
         }
         else if (key == "folded" && !tracks.empty())
             tracks.back().folded = true;
+        else if (key == "director-state")
+        {
+            int en = 0, fl = 1, hs = 0;
+            if (fields >> en >> fl >> hs)
+            {
+                loadedDirector.enabled = en != 0;
+                loadedDirector.followPlayhead = fl != 0;
+                loadedDirector.holdSection = hs;
+                hasDirectorData = true;
+            }
+        }
+        else if (key == "director-section")
+        {
+            PendingSection ps;
+            int sh = 0, sc = 0;
+            if (fields >> ps.sec.startSeconds >> sh >> sc)
+            {
+                ps.sec.energyShape = static_cast<EnergyShape>(std::clamp(sh, 0, static_cast<int>(EnergyShape::Count) - 1));
+                ps.sec.scaleMode = static_cast<DirectorScale>(std::clamp(sc, 0, static_cast<int>(DirectorScale::Count) - 1));
+                for (int i = 0; i < kMacroCount; ++i)
+                    fields >> ps.sec.macros[static_cast<size_t>(i)].start >> ps.sec.macros[static_cast<size_t>(i)].end;
+                pendingSections.push_back(std::move(ps));
+                hasDirectorData = true;
+            }
+        }
+        else if (key == "director-section-name" && !pendingSections.empty())
+            pendingSections.back().sec.name = rest;
+        else if (key == "director-section-note" && !pendingSections.empty())
+            pendingSections.back().sec.directive = unescapeNote(rest);
+        else if (key == "director-section-track" && !pendingSections.empty())
+        {
+            PendingOverride po;
+            int m = 0;
+            if (fields >> po.trackIdx >> m >> po.gainDb)
+            {
+                po.muted = m != 0;
+                pendingSections.back().overrides.push_back(po);
+            }
+        }
+        else if (key == "director-binding")
+        {
+            PendingBinding pb;
+            if (fields >> pb.macro >> pb.target >> pb.trackIdx >> pb.subIdx >> pb.paramIndex
+                >> pb.minVal >> pb.maxVal >> pb.baseVal >> pb.inverted)
+            {
+                std::getline(fields >> std::ws, pb.paramName);
+                pendingBindings.push_back(std::move(pb));
+                hasDirectorData = true;
+            }
+        }
     }
 
     const fs::path carlaPath = fs::u8path(path).parent_path() / fs::u8path(carlaFile);
@@ -949,6 +1405,63 @@ bool Session::load(const std::string& path)
     for (int id = static_cast<int>(used.size()) - 1; id >= 0; --id)
         if (!used[static_cast<size_t>(id)])
             removePlugin(static_cast<uint>(id));
+
+    fDirector = DirectorState{};
+    resetDirectorModulation(false);
+    if (hasDirectorData)
+    {
+        for (PendingSection& ps : pendingSections)
+        {
+            for (const PendingOverride& po : ps.overrides)
+            {
+                if (po.trackIdx >= 0 && po.trackIdx < static_cast<int>(fTracks.size()))
+                    ps.sec.trackOverrides.push_back({fTracks[static_cast<size_t>(po.trackIdx)].uid, po.muted, po.gainDb});
+            }
+            loadedDirector.sections.push_back(std::move(ps.sec));
+        }
+        for (const PendingBinding& pb : pendingBindings)
+        {
+            if (pb.trackIdx < 0 || pb.trackIdx >= static_cast<int>(fTracks.size()))
+                continue;
+            const Track& tr = fTracks[static_cast<size_t>(pb.trackIdx)];
+            MacroBinding b;
+            b.macro = static_cast<MacroId>(std::clamp(pb.macro, 0, kMacroCount - 1));
+            b.target = static_cast<BindingTarget>(std::clamp(pb.target, 0, 2));
+            b.track = tr.uid;
+            b.paramIndex = pb.paramIndex;
+            b.paramName = pb.paramName;
+            b.minValue = pb.minVal;
+            b.maxValue = pb.maxVal;
+            b.baseValue = pb.baseVal;
+            b.inverted = pb.inverted != 0;
+            bool ok = true;
+            if (b.target == BindingTarget::SendLevel)
+            {
+                b.targetUid = busUid(pb.subIdx);
+                ok = b.targetUid != 0;
+            }
+            else if (b.target == BindingTarget::PluginParam)
+            {
+                int pid = -1;
+                if (pb.subIdx == -1 && tr.kind == TrackKind::Instrument)
+                    pid = tr.instrument;
+                else if (pb.subIdx >= 0 && pb.subIdx < static_cast<int>(tr.inserts.size()))
+                    pid = static_cast<int>(tr.inserts[static_cast<size_t>(pb.subIdx)]);
+                b.targetUid = uidOf(pid);
+                ok = b.targetUid != 0;
+            }
+            if (ok)
+                loadedDirector.bindings.push_back(std::move(b));
+        }
+        fDirector = std::move(loadedDirector);
+        if (!fMarkers.empty() && fDirector.sections.empty())
+            syncDirectorSections(fDirector, fMarkers);
+    }
+    else if (!fMarkers.empty())
+    {
+        syncDirectorSections(fDirector, fMarkers);
+    }
+
     fReady = true;
     reroute();
     return true;
@@ -966,7 +1479,8 @@ bool SessionState::TrackState::operator==(const TrackState& o) const
 
 bool SessionState::operator==(const SessionState& o) const
 {
-    return tracks == o.tracks && masterVolume == o.masterVolume && tempo == o.tempo && key == o.key && markers == o.markers;
+    return tracks == o.tracks && masterVolume == o.masterVolume && tempo == o.tempo && key == o.key && markers == o.markers
+           && director == o.director;
 }
 
 SessionState Session::state() const
@@ -976,6 +1490,7 @@ SessionState Session::state() const
     s.tempo = fTempo;
     s.key = fKey;
     s.markers = fMarkers;
+    s.director = fDirector;
     for (const Track& t : fTracks)
     {
         SessionState::TrackState ts;
@@ -1147,6 +1662,11 @@ void Session::restore(const SessionState& s)
     setTempo(s.tempo);
     fKey = s.key;
     fMarkers = s.markers;
+    if (fDirectorApplied)
+        resetDirectorModulation(true);
+    else
+        resetDirectorModulation(false);
+    fDirector = s.director;
     reroute();
 }
 
@@ -1154,12 +1674,21 @@ void Session::dropUnused(const std::vector<const SessionState*>& keep)
 {
     std::vector<Uid> used;
     for (const SessionState* s : keep)
+    {
         for (const SessionState::TrackState& ts : s->tracks)
         {
             used.push_back(ts.uid);
             used.push_back(ts.instrument);
             used.insert(used.end(), ts.inserts.begin(), ts.inserts.end());
         }
+        for (const MacroBinding& b : s->director.bindings)
+        {
+            if (b.track)
+                used.push_back(b.track);
+            if (b.targetUid)
+                used.push_back(b.targetUid);
+        }
+    }
     auto isUsed = [&](Uid uid) { return std::find(used.begin(), used.end(), uid) != used.end(); };
 
     std::vector<uint> doomed;

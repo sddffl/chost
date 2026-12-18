@@ -7,7 +7,9 @@
 #include "core/AudioConvert.h"
 #include "core/AutoStrip.h"
 #include "core/ClipEdit.h"
+#include "core/Director.h"
 #include "core/RemasterProtocol.h"
+#include "core/Session.h"
 #include "core/Transport.h"
 
 #include <chrono>
@@ -318,6 +320,66 @@ void testAutoStrip()
     CHECK(valueOf(pc, 12) > 0.55f, "Pro-C Makeup gain: applied (%.3f)", valueOf(pc, 12));
 }
 
+void testDirector()
+{
+    std::printf("Kernel Director (Director.h)\n");
+
+    // EnergyShape curves
+    CHECK(std::fabs(evaluateEnergyShape(EnergyShape::Hold, 0.5f, 20.0f, 80.0f) - 50.0f) < 1e-3f, "Hold midpoint is 50");
+    CHECK(evaluateEnergyShape(EnergyShape::Hit, 0.0f, 50.0f, 50.0f) > 60.0f, "Hit accents at t=0");
+    const float st0 = evaluateEnergyShape(EnergyShape::Stairs, 0.1f, 0.0f, 90.0f);
+    const float st1 = evaluateEnergyShape(EnergyShape::Stairs, 0.3f, 0.0f, 90.0f);
+    const float st2 = evaluateEnergyShape(EnergyShape::Stairs, 0.8f, 0.0f, 90.0f);
+    CHECK(st0 == 0.0f && st1 > st0 && st2 > st1, "Stairs steps upward monotonically (%.1f -> %.1f -> %.1f)", st0, st1, st2);
+    CHECK(evaluateEnergyShape(EnergyShape::Arc, 0.5f, 50.0f, 50.0f) > 65.0f, "Arc peaks in the middle");
+    CHECK(evaluateEnergyShape(EnergyShape::Late, 0.5f, 0.0f, 100.0f) < 30.0f, "Late holds back at midpoint");
+    CHECK(evaluateEnergyShape(EnergyShape::Dip, 0.5f, 50.0f, 50.0f) < 30.0f, "Dip drops in the middle");
+    CHECK(evaluateEnergyShape(EnergyShape::Cut, 0.5f, 80.0f, 80.0f) < 40.0f, "Cut drops after initial beat");
+
+    // Multi-section evaluation + hold mode
+    DirectorState ds;
+    ds.enabled = true;
+    ds.followPlayhead = true;
+    syncDirectorSections(ds, {{0.0, "主歌"}, {8.0, "副歌"}});
+    CHECK(ds.sections.size() == 2 && ds.sections[0].name == "主歌" && ds.sections[1].name == "副歌",
+          "syncDirectorSections created 2 sections");
+    ds.sections[0].macros[static_cast<size_t>(MacroId::Energy)] = {30.0f, 30.0f};
+    ds.sections[0].directive = "keep verse tight";
+    ds.sections[1].macros[static_cast<size_t>(MacroId::Energy)] = {90.0f, 90.0f};
+
+    const DirectorEval ev0 = evaluateDirectorState(ds, 2.0, 16.0);
+    const DirectorEval ev1 = evaluateDirectorState(ds, 10.0, 16.0);
+    CHECK(ev0.sectionIndex == 0 && std::fabs(ev0.energy - 30.0f) < 1e-3f, "playhead 2s evaluates section 0");
+    CHECK(ev1.sectionIndex == 1 && std::fabs(ev1.energy - 90.0f) < 1e-3f, "playhead 10s evaluates section 1");
+
+    ds.followPlayhead = false;
+    ds.holdSection = 1;
+    const DirectorEval evHold = evaluateDirectorState(ds, 2.0, 16.0);
+    CHECK(evHold.sectionIndex == 1 && std::fabs(evHold.energy - 90.0f) < 1e-3f, "holdSection overrides playhead");
+
+    // Marker sync preserves existing section macros & directive
+    syncDirectorSections(ds, {{0.0, "主歌"}, {12.0, "副歌"}});
+    CHECK(ds.sections[0].directive == "keep verse tight" && std::fabs(ds.sections[1].startSeconds - 12.0) < 1e-6,
+          "syncDirectorSections preserves directive across marker move");
+
+    // Semantic actions
+    std::vector<Track> tracks(2);
+    tracks[0].uid = 101; tracks[0].name = "Vocals"; tracks[0].role = "lead";
+    tracks[1].uid = 102; tracks[1].name = "Pad"; tracks[1].role = "pad";
+
+    CHECK(!applyDirectorAction(ds, 0, "nonexistent", false, tracks), "unknown action rejected");
+    CHECK(applyDirectorAction(ds, 0, "darker", false, tracks) && ds.sections[0].macros[static_cast<size_t>(MacroId::Bright)].start < 55.0f,
+          "darker lowers Bright");
+    CHECK(applyDirectorAction(ds, 0, "sparser", false, tracks) && !ds.sections[0].trackOverrides.empty()
+              && ds.sections[0].trackOverrides[0].track == 102 && ds.sections[0].trackOverrides[0].muted,
+          "sparser mutes secondary pad track");
+    CHECK(applyDirectorAction(ds, 0, "denser", false, tracks) && !ds.sections[0].trackOverrides[0].muted,
+          "denser unmutes secondary pad track");
+    CHECK(applyDirectorAction(ds, 1, "build", true, tracks) && ds.sections[0].energyShape == EnergyShape::Stairs
+              && ds.sections[1].energyShape == EnergyShape::Stairs,
+          "whole-song build updates all sections");
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -330,5 +392,6 @@ int main(int argc, char** argv)
     testSplit(root);
     testRemasterLines();
     testAutoStrip();
+    testDirector();
     return check::failures();
 }

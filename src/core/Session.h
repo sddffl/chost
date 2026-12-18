@@ -11,10 +11,13 @@
 
 #pragma once
 
+#include "Director.h"
 #include "HostEngine.h"
 
 #include <cstdint>
+#include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace chost {
@@ -87,6 +90,7 @@ struct SessionState {
     double tempo = 120.0;
     std::string key;
     std::vector<Marker> markers;
+    DirectorState director;
     bool operator==(const SessionState& o) const;
     bool operator!=(const SessionState& o) const { return !(*this == o); }
 };
@@ -151,6 +155,17 @@ public:
     const std::vector<Marker>& markers() const { return fMarkers; }
     void setMarkers(std::vector<Marker> markers);
 
+    // Kernel Director: non-destructive macro modulation, section energy shapes, and semantic actions.
+    const DirectorState& director() const { return fDirector; }
+    void setDirector(const DirectorState& state);
+    void syncDirectorFromMarkers();
+    int autoBindDirectorMacros();
+    DirectorEval evaluateDirector(double seconds, double songDuration = 0.0);
+    const DirectorEval& lastDirectorEval() const { return fLastDirectorEval; }
+    bool directorApplied() const { return fDirectorApplied; }
+    Uid pluginUidOf(uint pluginId) const { return uidOf(static_cast<int>(pluginId)); }
+    int pluginIdOf(Uid pluginUid) const { return idOf(pluginUid); }
+
     // The metronome: a click part (see Click.h) played by an instrument straight to the output, outside the
     // mix, so it is neither saved nor exported. Its player is made once and then just reads another file.
     bool setClick(const std::string& midiPath, const std::string& instrumentSpec);
@@ -210,6 +225,7 @@ private:
     uint inputOf(const Track& bus) const;
     bool addSendGain(Track& t, Uid bus, float level);
     void dropSends(Uid bus);           // the sends and outputs to a bus that goes
+    void resetDirectorModulation(bool restorePluginParams);
 
     HostEngine& fHost;
     std::vector<Track> fTracks;
@@ -225,6 +241,13 @@ private:
     double fTempo = 120.0;
     std::string fKey;
     std::vector<Marker> fMarkers;
+    DirectorState fDirector;
+    DirectorEval fLastDirectorEval;
+    bool fDirectorApplied = false;
+    std::map<Uid, float> fTrackGainModDb;
+    std::map<Uid, bool> fTrackMuteMod;
+    std::map<std::pair<Uid, Uid>, float> fSendGainModDb;
+    std::map<std::pair<uint, uint32_t>, float> fAppliedPluginParams;
     int fClick = -1;      // carla ids of the metronome's MIDI player, instrument and gain, -1 until there is one
     int fClickInstrument = -1;
     int fClickGain = -1;

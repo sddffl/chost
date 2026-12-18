@@ -8,6 +8,7 @@
 //       in the live engine crashes carla 2.5 too often to test with (docs/AUDIT.md, finding #20).
 
 #include "check.h"
+#include "core/AudioConvert.h"
 #include "core/HostEngine.h"
 #include "core/Session.h"
 
@@ -15,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -82,6 +84,86 @@ int main(int argc, char** argv)
         const double want = 60.0 / bpm;
         CHECK(std::fabs(period - want) < 0.03 * want, "session at %.0f BPM: the plugin hears %.1f BPM", bpm, period > 0 ? 60.0 / period : 0.0);
     }
+
+    // Kernel Director offline consistency + .chost persistence
+    std::printf("Kernel Director modulation in offline render & .chost round-trip\n");
+    {
+        namespace fs = std::filesystem;
+        const fs::path tmpDir = fs::temp_directory_path() / "chost-director-offline";
+        fs::remove_all(tmpDir);
+        fs::create_directories(tmpDir);
+        const fs::path wavPath = tmpDir / "tone.wav";
+        const fs::path sessionPath = tmpDir / "dir.chost";
+
+        const uint32_t rate = 48000;
+        const size_t totalFrames = rate; // 1.0 s
+        std::vector<float> stereo(totalFrames * 2);
+        for (size_t i = 0; i < totalFrames; ++i)
+            stereo[2 * i] = stereo[2 * i + 1] = static_cast<float>(0.5 * std::sin(2.0 * 3.14159265358979323846 * 440.0 * i / rate));
+        std::string err;
+        chost::writeWavFile(wavPath.u8string(), stereo, 2, rate, err);
+
+        {
+            chost::HostEngine saveHost;
+            if (saveHost.startOffline(rate, 256))
+            {
+                chost::Session ss(saveHost);
+                ss.init();
+                const int tr = ss.addTrack("Lead");
+                if (tr >= 0)
+                    ss.setTrackFile(tr, wavPath.u8string());
+                chost::DirectorState ds;
+                ds.enabled = true;
+                ds.followPlayhead = true;
+                chost::syncDirectorSections(ds, {{0.0, "Quiet"}, {0.5, "Loud"}});
+                ds.sections[0].macros[static_cast<size_t>(chost::MacroId::Energy)] = {0.0f, 0.0f};
+                ds.sections[1].macros[static_cast<size_t>(chost::MacroId::Energy)] = {100.0f, 100.0f};
+                chost::MacroBinding b;
+                b.macro = chost::MacroId::Energy;
+                b.target = chost::BindingTarget::TrackVolume;
+                b.track = ss.tracks()[0].uid;
+                b.minValue = -18.0f;
+                b.maxValue = 0.0f;
+                ds.bindings.push_back(b);
+                ss.setDirector(ds);
+                ss.save(sessionPath.u8string());
+                saveHost.stop();
+            }
+        }
+
+        chost::HostEngine renderHost;
+        if (renderHost.startOffline(rate, 256))
+        {
+            chost::Session rs(renderHost);
+            const bool loaded = rs.load(sessionPath.u8string());
+            CHECK(loaded && rs.director().enabled && rs.director().sections.size() == 2 && rs.director().bindings.size() == 1,
+                  "director state & bindings loaded from .chost");
+            std::vector<float> rl(256), rr(256);
+            double sumSqFirst = 0.0, sumSqSecond = 0.0;
+            size_t countFirst = 0, countSecond = 0;
+            for (size_t done = 0; done < rate; done += 256)
+            {
+                const double sec = static_cast<double>(done) / rate;
+                rs.evaluateDirector(sec, 1.0);
+                renderHost.renderBlock(rl.data(), rr.data(), 256);
+                if (sec >= 0.1 && sec < 0.45)
+                {
+                    for (float v : rl) { sumSqFirst += v * v; ++countFirst; }
+                }
+                else if (sec >= 0.6 && sec < 0.95)
+                {
+                    for (float v : rl) { sumSqSecond += v * v; ++countSecond; }
+                }
+            }
+            const double rms1 = countFirst ? std::sqrt(sumSqFirst / countFirst) : 0.0;
+            const double rms2 = countSecond ? std::sqrt(sumSqSecond / countSecond) : 0.0;
+            const double diffDb = (rms1 > 1e-6 && rms2 > 1e-6) ? 20.0 * std::log10(rms2 / rms1) : 0.0;
+            CHECK(diffDb > 12.0, "offline director energy modulation makes second half %.1f dB louder", diffDb);
+            renderHost.stop();
+        }
+        fs::remove_all(tmpDir);
+    }
+
     host.stop();
     return check::failures();
 }
